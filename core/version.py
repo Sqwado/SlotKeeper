@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 
 # Bumpée par la CI à chaque tag vX.Y.Z (ne pas y mettre d'infos perso).
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 
-# Injecté au build CI : "owner/repo". Peut aussi venir de l'env.
-GITHUB_REPO = os.environ.get("SLOTKEEPER_GITHUB_REPO", "").strip()
+# Défaut figé dans le binaire (CI peut surcharger via SLOTKEEPER_GITHUB_REPO).
+_DEFAULT_GITHUB_REPO = "Sqwado/SlotKeeper"
+GITHUB_REPO = (
+    os.environ.get("SLOTKEEPER_GITHUB_REPO", _DEFAULT_GITHUB_REPO).strip() or _DEFAULT_GITHUB_REPO
+)
 
 # Noms d'assets publiés sur chaque Release GitHub
 INSTALLER_ASSET_NAME = "SlotKeeper_setup.exe"

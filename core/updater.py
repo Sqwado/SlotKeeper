@@ -30,6 +30,11 @@ logger = logging.getLogger("slotkeeper.updater")
 
 USER_AGENT = f"SlotKeeper/{APP_VERSION}"
 
+# Win32 — sortir du Job Object PyInstaller sinon l'installeur meurt avec l'app
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
 
 @dataclass
 class UpdateInfo:
@@ -50,7 +55,7 @@ def _http_get_json(url: str, timeout: int = 20) -> dict[str, Any]:
     return data
 
 
-def _http_download(url: str, dest: Path, timeout: int = 120) -> None:
+def _http_download(url: str, dest: Path, timeout: int = 180) -> None:
     request = Request(url, headers={"User-Agent": USER_AGENT})
     with urlopen(request, timeout=timeout) as response, dest.open("wb") as handle:
         while True:
@@ -120,7 +125,6 @@ def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
             installer_url = str(asset.get("browser_download_url") or "")
             break
     if not installer_url:
-        # Prendre le premier .exe setup si présent
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
@@ -150,8 +154,86 @@ def _installed_exe_path() -> Path:
     return Path(local) / "Programs" / "SlotKeeper" / "SlotKeeper.exe"
 
 
+def _write_update_script(setup_path: Path, exe_path: Path, app_pid: int) -> Path:
+    """Script cmd : attend la fin de l'app, lance Inno, relance SlotKeeper."""
+    temp = Path(tempfile.gettempdir())
+    script = temp / "slotkeeper_update.cmd"
+    log = temp / "slotkeeper_update.log"
+    # Chemins quotés pour cmd ; pas de caractères spéciaux dans le log path typique
+    lines = [
+        "@echo off",
+        "setlocal",
+        f'echo [%date% %time%] update start pid={app_pid} > "{log}"',
+        f'echo setup={setup_path} >> "{log}"',
+        f'echo exe={exe_path} >> "{log}"',
+        ":wait_app",
+        f'tasklist /FI "PID eq {app_pid}" 2>nul | find "{app_pid}" >nul',
+        "if not errorlevel 1 (",
+        "  timeout /t 1 /nobreak >nul",
+        "  goto wait_app",
+        ")",
+        f'echo [%date% %time%] app exited >> "{log}"',
+        "timeout /t 2 /nobreak >nul",
+        (
+            f'"{setup_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
+            f"/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS"
+        ),
+        f'echo [%date% %time%] setup exit=%ERRORLEVEL% >> "{log}"',
+        f'if exist "{exe_path}" (',
+        f'  start "" "{exe_path}"',
+        f'  echo [%date% %time%] relaunched >> "{log}"',
+        ") else (",
+        f'  echo [%date% %time%] exe missing after setup >> "{log}"',
+        ")",
+        "endlocal",
+    ]
+    script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    return script
+
+
+def _spawn_detached(script: Path) -> None:
+    """Lance le script hors du Job Object parent (sinon Windows le tue à la sortie)."""
+    script_s = str(script)
+
+    # 1) Préférer ShellExecute → processus créé via le shell, hors job PyInstaller
+    try:
+        import ctypes
+
+        rc = int(ctypes.windll.shell32.ShellExecuteW(None, "open", script_s, None, None, 0))
+        if rc > 32:
+            logger.info("Update script lancé via ShellExecuteW (rc=%s)", rc)
+            return
+        logger.warning("ShellExecuteW a échoué (rc=%s) — fallback CreateProcess", rc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ShellExecuteW indisponible (%s) — fallback CreateProcess", exc)
+
+    flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP | _CREATE_BREAKAWAY_FROM_JOB
+    try:
+        subprocess.Popen(
+            ["cmd.exe", "/c", script_s],
+            creationflags=flags,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        logger.info("Update script lancé via CreateProcess breakaway")
+        return
+    except OSError as exc:
+        logger.warning("BREAKAWAY refusé (%s) — dernier recours sans breakaway", exc)
+
+    subprocess.Popen(
+        ["cmd.exe", "/c", script_s],
+        creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def download_and_apply_update(installer_url: str) -> None:
-    """Télécharge l'installeur Inno, l'applique en silencieux, puis relance l'app."""
+    """Télécharge l'installeur Inno, l'applique hors process, puis relance l'app."""
     downloads = Path.home() / "Downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     setup_path = downloads / INSTALLER_ASSET_NAME
@@ -159,22 +241,16 @@ def download_and_apply_update(installer_url: str) -> None:
     try:
         _http_download(installer_url, setup_path)
     except Exception:
-        # Fallback temp si Downloads inaccessible
         setup_path = Path(tempfile.gettempdir()) / INSTALLER_ASSET_NAME
         _http_download(installer_url, setup_path)
 
+    if not setup_path.is_file() or setup_path.stat().st_size < 1_000_000:
+        raise RuntimeError(f"Téléchargement installateur invalide : {setup_path}")
+
     exe_path = _installed_exe_path()
-    # Délai pour déverrouiller l'exe → setup silencieux → relance explicite
-    # (Inno [Run] postinstall peut aussi relancer ; start couvre les anciens setups.)
-    cmdline = (
-        f'timeout /t 3 /nobreak >nul '
-        f'& "{setup_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
-        f'/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS '
-        f'& if exist "{exe_path}" start "" "{exe_path}"'
-    )
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(["cmd", "/c", cmdline], creationflags=creationflags)
-    logger.info("Installateur planifié + relance — fermeture de SlotKeeper")
+    script = _write_update_script(setup_path, exe_path, os.getpid())
+    _spawn_detached(script)
+    logger.info("Installateur planifié (%s) — fermeture de SlotKeeper", script)
     os._exit(0)
 
 

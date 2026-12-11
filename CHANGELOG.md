@@ -2,6 +2,24 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.4 — 2026-12-11
+
+### Summary
+
+> - Correctif critique auto-update : l’installateur silencieux était tué avec l’app (Job Object PyInstaller), donc la version installée ne bougeait jamais.
+
+### Fixed
+
+#### Updates
+- Lancement du setup **hors** du Job Object (`ShellExecute` + script `.cmd` qui attend la fin du PID)
+- Relance Inno dédiée au mode `/VERYSILENT`
+- `GITHUB_REPO` figé par défaut (`Sqwado/SlotKeeper`) dans le binaire
+
+### Install
+
+1. **Une fois** : lancez manuellement `SlotKeeper_setup.exe` (Downloads ou cette Release) — les builds ≤ 1.0.3 ne peuvent pas s’auto-réparer
+2. Ensuite les MAJ in-app fonctionneront
+
 ## 1.0.3 — 2026-12-11
 
 ### Summary

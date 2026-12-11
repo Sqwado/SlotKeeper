@@ -20,14 +20,27 @@ def patch_github_repo(repo: str) -> None:
     """Fige owner/repo dans version.py pour l'auto-update du binaire."""
     text = VERSION_FILE.read_text(encoding="utf-8")
     text, n = re.subn(
-        r"^GITHUB_REPO\s*=\s*.*$",
-        f'GITHUB_REPO = os.environ.get("SLOTKEEPER_GITHUB_REPO", "{repo}").strip() or "{repo}"',
+        r"^_DEFAULT_GITHUB_REPO\s*=\s*.*$",
+        f'_DEFAULT_GITHUB_REPO = "{repo}"',
         text,
         count=1,
         flags=re.MULTILINE,
     )
     if n != 1:
-        raise RuntimeError("GITHUB_REPO introuvable dans core/version.py")
+        # Ancien format (une seule ligne GITHUB_REPO = ...)
+        text, n = re.subn(
+            r"^GITHUB_REPO\s*=\s*.*$",
+            f'_DEFAULT_GITHUB_REPO = "{repo}"\n'
+            f"GITHUB_REPO = (\n"
+            f'    os.environ.get("SLOTKEEPER_GITHUB_REPO", _DEFAULT_GITHUB_REPO).strip() '
+            f"or _DEFAULT_GITHUB_REPO\n"
+            f")",
+            text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    if n != 1:
+        raise RuntimeError("GITHUB_REPO / _DEFAULT_GITHUB_REPO introuvable dans core/version.py")
     VERSION_FILE.write_text(text, encoding="utf-8", newline="\n")
 
 
