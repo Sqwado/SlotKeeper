@@ -46,6 +46,24 @@ INNO_UNINSTALL_KEY = (
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_DETACHED_PROCESS = 0x00000008
+
+# PyInstaller 6.10+ : si ces vars sont héritées, la relance croit être un worker
+# et charge l'ancien _MEI déjà supprimé → Failed to load Python DLL.
+_PYI_ENV_KILL = (
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+)
+
+
+def _clean_spawn_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _PYI_ENV_KILL}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 @dataclass
@@ -282,6 +300,14 @@ def _write_apply_script(
         "  exit /b 5",
         ")",
         "timeout /t 2 /nobreak >nul",
+        # Coupe l'héritage worker PyInstaller (sinon python313.dll introuvable)
+        "set PYINSTALLER_RESET_ENVIRONMENT=1",
+        'set "_PYI_APPLICATION_HOME_DIR="',
+        'set "_PYI_ARCHIVE_FILE="',
+        'set "_PYI_PARENT_PROCESS_LEVEL="',
+        'set "_PYI_SPLASH_IPC="',
+        'set "_MEIPASS="',
+        'set "_MEIPASS2="',
         f'start "" "{target}"',
         f'echo [%date% %time%] relaunched>>"{log}"',
         "endlocal",
@@ -291,21 +317,15 @@ def _write_apply_script(
 
 
 def spawn_apply_helper(script: Path) -> None:
-    """Démarre le helper hors du Job Object PyInstaller."""
+    """Démarre le helper hors du Job Object, sans env _PYI_* (relance propre)."""
     script_s = str(script)
-    try:
-        import ctypes
-
-        # SW_HIDE = 0
-        rc = int(ctypes.windll.shell32.ShellExecuteW(None, "open", script_s, None, None, 0))
-        if rc > 32:
-            logger.info("apply_update via ShellExecuteW rc=%s", rc)
-            return
-        logger.warning("ShellExecuteW rc=%s — fallback", rc)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ShellExecuteW: %s", exc)
-
-    flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP | _CREATE_BREAKAWAY_FROM_JOB
+    env = _clean_spawn_env()
+    flags = (
+        _CREATE_NO_WINDOW
+        | _CREATE_NEW_PROCESS_GROUP
+        | _CREATE_BREAKAWAY_FROM_JOB
+        | _DETACHED_PROCESS
+    )
     try:
         subprocess.Popen(
             ["cmd.exe", "/c", script_s],
@@ -314,8 +334,15 @@ def spawn_apply_helper(script: Path) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=str(script.parent),
         )
-    except OSError:
+        logger.info("apply_update via Popen (env cleaned)")
+        return
+    except OSError as exc:
+        logger.warning("Popen breakaway failed: %s — fallback", exc)
+
+    try:
         subprocess.Popen(
             ["cmd.exe", "/c", script_s],
             creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
@@ -323,7 +350,25 @@ def spawn_apply_helper(script: Path) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=str(script.parent),
         )
+        logger.info("apply_update via Popen fallback (env cleaned)")
+        return
+    except OSError as exc:
+        logger.warning("Popen fallback failed: %s — ShellExecuteW", exc)
+
+    try:
+        import ctypes
+
+        rc = int(ctypes.windll.shell32.ShellExecuteW(None, "open", script_s, None, None, 0))
+        if rc > 32:
+            logger.info("apply_update via ShellExecuteW rc=%s", rc)
+            return
+        logger.warning("ShellExecuteW rc=%s", rc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ShellExecuteW: %s", exc)
+        raise
 
 
 def handoff_and_quit(script: Path) -> None:

@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.10 — 2026-12-11
+
+### Summary
+
+> - Correctif auto-update : plus de `Failed to load Python DLL` à la réouverture (héritage `_PYI_*` / PyInstaller 6.10+).
+
+### Fixed
+
+#### Updates
+- Relance avec `PYINSTALLER_RESET_ENVIRONMENT=1` et purge des variables `_PYI_*` / `_MEIPASS*`
+- Helper démarré via `Popen` + env nettoyé (évite le faux mode « worker » qui charge un `_MEI` déjà effacé)
+
+### Install
+
+1. Si la MAJ a planté à la réouverture : lance SlotKeeper depuis le menu Démarrer (le binaire est déjà à jour)
+2. Ou installe une fois `SlotKeeper_setup.exe` 1.0.10 — les MAJ suivantes se rouvriront correctement
+
 ## 1.0.9 — 2026-12-11
 
 ### Summary
