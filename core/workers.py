@@ -239,6 +239,7 @@ class UpdateGameWorker(QThread):
         local_save_path: str,
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
+        icon_path: str = "",
         *,
         update_catalog: bool = True,
         realign_mirrors: bool = True,
@@ -251,6 +252,7 @@ class UpdateGameWorker(QThread):
         self.local_save_path = local_save_path
         self.local_save_mirrors = list(local_save_mirrors or [])
         self.extra_exes = list(extra_exes or [])
+        self.icon_path = str(icon_path or "").strip()
         self.update_catalog = update_catalog
         self.realign_mirrors = realign_mirrors
 
@@ -269,6 +271,7 @@ class UpdateGameWorker(QThread):
                 user=username,
                 local_save_mirrors=self.local_save_mirrors,
                 extra_exes=self.extra_exes,
+                icon_path=self.icon_path,
             )
 
             if self.realign_mirrors and self.local_save_mirrors:
@@ -327,6 +330,7 @@ class PublishGameWorker(QThread):
         upload_now: bool,
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
+        icon_path: str = "",
     ) -> None:
         super().__init__()
         self.config = config
@@ -336,6 +340,7 @@ class PublishGameWorker(QThread):
         self.local_save_path = local_save_path
         self.local_save_mirrors = list(local_save_mirrors or [])
         self.extra_exes = list(extra_exes or [])
+        self.icon_path = str(icon_path or "").strip()
         self.upload_now = upload_now
 
     def run(self) -> None:
@@ -353,6 +358,7 @@ class PublishGameWorker(QThread):
                 user=username,
                 local_save_mirrors=self.local_save_mirrors,
                 extra_exes=self.extra_exes,
+                icon_path=self.icon_path,
             )
 
             info = connection_info_from_config(self.config)

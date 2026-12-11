@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -48,6 +49,7 @@ from core.workers import (
 )
 from ui.conflict_dialog import ConflictDialog
 from ui.game_dialog import GameDialog
+from ui.game_icons import display_size, icon_for_game, pixmap_for_label
 from ui.i18n import set_language, tr
 from ui.link_cloud_dialog import LinkCloudDialog
 from ui.settings_dialog import SettingsDialog
@@ -64,6 +66,19 @@ STATUS_STYLES = {
     "unlinked": "statusUnlinked",
     "syncing": "statusRunning",
 }
+
+_STATUS_SORT_RANK = {
+    "running": 0,
+    "syncing": 1,
+    "different": 2,
+    "local_only": 3,
+    "cloud_only": 4,
+    "missing_both": 5,
+    "unlinked": 6,
+    "equal": 7,
+}
+
+_FILTER_ATTENTION = frozenset({"different", "local_only", "cloud_only", "missing_both"})
 
 _UPDATE_DIALOG_TITLE = "Mises à jour"
 _CONFLICT_RESULTS = frozenset(
@@ -135,6 +150,8 @@ class GameCard(QFrame):
         status_key: str,
         actions: list[tuple[str, str, Callable[..., None]]],
         parent=None,
+        *,
+        icon: QIcon | None = None,
     ) -> None:
         super().__init__(parent)
         self.game_id = game_id
@@ -147,6 +164,14 @@ class GameCard(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(12)
 
+        self.icon_label = QLabel()
+        side = display_size()
+        self.icon_label.setFixedSize(side, side)
+        self.icon_label.setObjectName("gameIcon")
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_icon(icon or icon_for_game(title=title))
+        layout.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
         text_col = QVBoxLayout()
         text_col.setSpacing(4)
         self.title_label = QLabel(title)
@@ -156,6 +181,7 @@ class GameCard(QFrame):
         self.subtitle_label = QLabel(subtitle)
         self.subtitle_label.setObjectName("mutedLabel")
         self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setVisible(bool(subtitle.strip()))
         self.status_label = QLabel()
         self.set_status(status_key)
         text_col.addWidget(self.title_label)
@@ -163,8 +189,8 @@ class GameCard(QFrame):
         text_col.addWidget(self.status_label)
         layout.addLayout(text_col, 1)
 
-        btn_col = QVBoxLayout()
-        btn_col.setSpacing(6)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         for label, object_name, callback in actions:
             btn = QPushButton(label)
             if object_name:
@@ -172,9 +198,11 @@ class GameCard(QFrame):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             # clicked(bool) ne doit pas écraser les args des lambdas (ex. game_id ← False)
             btn.clicked.connect(lambda *_args, cb=callback: cb())
-            btn_col.addWidget(btn)
-        btn_col.addStretch(1)
-        layout.addLayout(btn_col)
+            btn_row.addWidget(btn)
+        layout.addLayout(btn_row, 0)
+
+    def set_icon(self, icon: QIcon) -> None:
+        self.icon_label.setPixmap(pixmap_for_label(icon, display_size()))
 
     def set_status(self, status_key: str) -> None:
         obj = STATUS_STYLES.get(status_key, "mutedLabel")
@@ -219,6 +247,12 @@ class MainWindow(QMainWindow):
         self._open_modals: set[str] = set()
         self._startup_update_check = True
         self._start_minimized = start_minimized
+        self._list_sort = str(self.config.app_settings.get("list_sort", "name"))
+        self._list_sort_asc = bool(self.config.app_settings.get("list_sort_asc", True))
+        self._list_filter_status = str(
+            self.config.app_settings.get("list_filter_status", "all")
+        )
+        self._list_filter_text = ""
 
     def _show_initial_window(self, start_minimized: bool) -> None:
         if start_minimized and QSystemTrayIcon.isSystemTrayAvailable():
@@ -304,6 +338,37 @@ class MainWindow(QMainWindow):
         header.addWidget(self.settings_btn)
         root.addLayout(header)
 
+    def _build_list_toolbar(self, root: QVBoxLayout) -> None:
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(180)
+        self.search_edit.textChanged.connect(self._on_list_filter_changed)
+        bar.addWidget(self.search_edit, 2)
+
+        self.filter_combo = QComboBox()
+        self.filter_combo.setMinimumWidth(150)
+        self.filter_combo.currentIndexChanged.connect(self._on_list_filter_combo)
+        bar.addWidget(self.filter_combo, 1)
+
+        self.sort_name_btn = QPushButton()
+        self.sort_name_btn.setObjectName("sortColumnButton")
+        self.sort_name_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sort_name_btn.clicked.connect(lambda: self._toggle_sort("name"))
+        bar.addWidget(self.sort_name_btn)
+
+        self.sort_status_btn = QPushButton()
+        self.sort_status_btn.setObjectName("sortColumnButton")
+        self.sort_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sort_status_btn.clicked.connect(lambda: self._toggle_sort("status"))
+        bar.addWidget(self.sort_status_btn)
+
+        root.addLayout(bar)
+        self._populate_filter_combo()
+        self._refresh_sort_buttons()
+
     def _build_ui(self) -> None:
         central = QWidget()
         central.setObjectName("centralHost")
@@ -319,6 +384,7 @@ class MainWindow(QMainWindow):
         self.machine_label.setObjectName("mutedLabel")
         root.addWidget(self.machine_label)
 
+        self._build_list_toolbar(root)
         self._retranslate_chrome()
 
         scroll = QScrollArea()
@@ -346,6 +412,11 @@ class MainWindow(QMainWindow):
         self.add_btn.setText(tr("main.add_game"))
         self.settings_btn.setText(tr("main.settings"))
         self.machine_label.setText(tr("main.machine", name=self.config.machine_name))
+        if hasattr(self, "search_edit"):
+            self.search_edit.setPlaceholderText(tr("main.filter_search"))
+            self.search_edit.setAccessibleName(tr("main.filter_search"))
+            self._populate_filter_combo()
+            self._refresh_sort_buttons()
         if hasattr(self, "tray"):
             self.tray.setToolTip(tr("main.tray_tip"))
             menu = self.tray.contextMenu()
@@ -359,6 +430,107 @@ class MainWindow(QMainWindow):
                 actions = [a for a in menu.actions() if not a.isSeparator()]
                 for action, text in zip(actions, labels):
                     action.setText(text)
+
+    def _populate_filter_combo(self) -> None:
+        if not hasattr(self, "filter_combo"):
+            return
+        current = self._list_filter_status
+        self.filter_combo.blockSignals(True)
+        self.filter_combo.clear()
+        options = [
+            ("all", tr("main.filter_all")),
+            ("attention", tr("main.filter_attention")),
+            ("equal", tr("status.equal")),
+            ("different", tr("status.different")),
+            ("unlinked", tr("status.unlinked")),
+            ("running", tr("status.running")),
+        ]
+        for value, label in options:
+            self.filter_combo.addItem(label, value)
+        idx = self.filter_combo.findData(current)
+        self.filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.filter_combo.blockSignals(False)
+
+    def _sort_button_label(self, column: str, title: str) -> str:
+        if self._list_sort != column:
+            return title
+        arrow = "▲" if self._list_sort_asc else "▼"
+        return f"{title} {arrow}"
+
+    def _refresh_sort_buttons(self) -> None:
+        if not hasattr(self, "sort_name_btn"):
+            return
+        self.sort_name_btn.setText(self._sort_button_label("name", tr("main.sort_name")))
+        self.sort_status_btn.setText(
+            self._sort_button_label("status", tr("main.sort_status"))
+        )
+        for btn, column in (
+            (self.sort_name_btn, "name"),
+            (self.sort_status_btn, "status"),
+        ):
+            active = self._list_sort == column
+            btn.setProperty("sortActive", active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _persist_list_prefs(self) -> None:
+        self.config.app_settings["list_sort"] = self._list_sort
+        self.config.app_settings["list_sort_asc"] = self._list_sort_asc
+        self.config.app_settings["list_filter_status"] = self._list_filter_status
+        self.config.save()
+
+    def _toggle_sort(self, column: str) -> None:
+        if self._list_sort == column:
+            self._list_sort_asc = not self._list_sort_asc
+        else:
+            self._list_sort = column
+            self._list_sort_asc = True
+        self._persist_list_prefs()
+        self._refresh_sort_buttons()
+        self._render_lists()
+
+    def _on_list_filter_changed(self, text: str) -> None:
+        self._list_filter_text = text.strip().lower()
+        self._render_lists()
+
+    def _on_list_filter_combo(self, _index: int) -> None:
+        value = str(self.filter_combo.currentData() or "all")
+        self._list_filter_status = value
+        self._persist_list_prefs()
+        self._render_lists()
+
+    def _status_matches_filter(self, status_key: str) -> bool:
+        selected = self._list_filter_status or "all"
+        if selected == "all":
+            return True
+        if selected == "attention":
+            return status_key in _FILTER_ATTENTION
+        if selected == "different":
+            return status_key in {"different", "local_only", "cloud_only"}
+        if selected == "running":
+            return status_key in {"running", "syncing"}
+        return status_key == selected
+
+    def _name_matches_filter(self, name: str, subtitle: str = "") -> bool:
+        needle = self._list_filter_text
+        if not needle:
+            return True
+        hay = f"{name}\n{subtitle}".lower()
+        return needle in hay
+
+    def _sorted_entries(
+        self,
+        entries: list[tuple[str, str, str, dict[str, Any]]],
+    ) -> list[tuple[str, str, str, dict[str, Any]]]:
+        """entries = (game_id, name, status_key, payload)."""
+
+        def sort_key(item: tuple[str, str, str, dict[str, Any]]) -> tuple:
+            _gid, name, status, _payload = item
+            if self._list_sort == "status":
+                return (_STATUS_SORT_RANK.get(status, 50), name.casefold(), _gid)
+            return (name.casefold(), _STATUS_SORT_RANK.get(status, 50), _gid)
+
+        return sorted(entries, key=sort_key, reverse=not self._list_sort_asc)
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -784,6 +956,17 @@ class MainWindow(QMainWindow):
             return "syncing"
         return self.comparisons.get(game_id, {}).get("result", "missing_both")
 
+    def _linked_search_blob(self, name: str, info: dict[str, Any]) -> str:
+        """Texte de recherche : nom + chemins (même s'ils ne sont pas affichés)."""
+        parts = [
+            name,
+            str(info.get("local_save_path") or ""),
+            str(info.get("exe_path") or ""),
+            *ConfigManager.game_save_mirrors(info),
+            *ConfigManager.game_extra_exes(info),
+        ]
+        return "\n".join(parts)
+
     def _render_linked_games(self, installed: dict[str, Any], catalog_games: dict) -> None:
         self._add_section(tr("main.section_linked"))
         if not installed:
@@ -791,30 +974,42 @@ class MainWindow(QMainWindow):
             empty.setObjectName("mutedLabel")
             self.list_layout.addWidget(empty)
             return
+
+        entries: list[tuple[str, str, str, dict[str, Any]]] = []
         for game_id, info in installed.items():
-            name = catalog_games.get(game_id, {}).get("name") or game_id
+            name = str(catalog_games.get(game_id, {}).get("name") or game_id)
+            status = self._game_status_key(game_id)
+            if not self._status_matches_filter(status):
+                continue
+            if not self._name_matches_filter(self._linked_search_blob(name, info)):
+                continue
+            entries.append((game_id, name, status, info))
+
+        if not entries:
+            empty = QLabel(tr("main.filter_empty"))
+            empty.setObjectName("mutedLabel")
+            self.list_layout.addWidget(empty)
+            return
+
+        for game_id, name, status, info in self._sorted_entries(entries):
             actions = [
                 (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
                 (tr("main.edit"), "", lambda gid=game_id: self._edit_game(gid)),
                 (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
             ]
-            primary = str(info.get("local_save_path", "") or "")
-            mirrors = ConfigManager.game_save_mirrors(info)
-            extra_exes = ConfigManager.game_extra_exes(info)
-            subtitle = primary
-            extras: list[str] = []
-            if mirrors:
-                extras.append(f"{len(mirrors)} save(s)")
-            if extra_exes:
-                extras.append(f"{len(extra_exes)} exe(s)")
-            if extras:
-                subtitle = f"{primary}\n+ {' · '.join(extras)}"
+            exe_path = str(info.get("exe_path") or "")
             card = GameCard(
                 game_id,
                 name,
-                subtitle,
-                self._game_status_key(game_id),
+                "",
+                status,
                 actions,
+                icon=icon_for_game(
+                    title=name,
+                    exe_path=exe_path,
+                    icon_path=str(info.get("icon_path") or ""),
+                    extra_exe_paths=ConfigManager.game_extra_exes(info),
+                ),
             )
             self.list_layout.addWidget(card)
 
@@ -825,7 +1020,25 @@ class MainWindow(QMainWindow):
             empty.setObjectName("mutedLabel")
             self.list_layout.addWidget(empty)
             return
+
+        entries: list[tuple[str, str, str, dict[str, Any]]] = []
         for game_id, info in self.unlinked.items():
+            name = str(info.get("name") or game_id)
+            status = "unlinked"
+            search_blob = f"{name}\n{info.get('save_template_path') or ''}"
+            if not self._status_matches_filter(status):
+                continue
+            if not self._name_matches_filter(search_blob):
+                continue
+            entries.append((game_id, name, status, info))
+
+        if not entries:
+            empty = QLabel(tr("main.filter_empty"))
+            empty.setObjectName("mutedLabel")
+            self.list_layout.addWidget(empty)
+            return
+
+        for game_id, name, status, info in self._sorted_entries(entries):
             actions = [
                 (
                     tr("main.configure_pc"),
@@ -835,10 +1048,11 @@ class MainWindow(QMainWindow):
             ]
             card = GameCard(
                 game_id,
-                info.get("name", game_id),
-                info.get("save_template_path", ""),
-                "unlinked",
+                name,
+                "",
+                status,
                 actions,
+                icon=icon_for_game(title=name),
             )
             self.list_layout.addWidget(card)
 
@@ -922,6 +1136,7 @@ class MainWindow(QMainWindow):
                 upload_now=data["upload_now"],
                 local_save_mirrors=data.get("local_save_mirrors") or [],
                 extra_exes=data.get("extra_exes") or [],
+                icon_path=str(data.get("icon_path") or ""),
             )
             self._keep_worker(worker)
             worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
@@ -954,6 +1169,7 @@ class MainWindow(QMainWindow):
                 save_path=str(game.get("local_save_path") or ""),
                 save_mirrors=ConfigManager.game_save_mirrors(game),
                 extra_exes=ConfigManager.game_extra_exes(game),
+                icon_path=str(game.get("icon_path") or ""),
                 edit_mode=True,
             )
             if dialog.exec() != dialog.DialogCode.Accepted:
@@ -968,6 +1184,7 @@ class MainWindow(QMainWindow):
                 local_save_path=data["local_save_path"],
                 local_save_mirrors=data.get("local_save_mirrors") or [],
                 extra_exes=data.get("extra_exes") or [],
+                icon_path=str(data.get("icon_path") or ""),
                 update_catalog=self._can_connect(),
                 realign_mirrors=True,
             )

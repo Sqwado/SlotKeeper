@@ -2,6 +2,31 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.21 — 2026-12-11
+
+### Summary
+
+> - Cartes plus lisibles (icônes, filtres, tri) ; formulaire jeu avec listes exe / saves compactes.
+
+### New
+
+#### UI
+- Barre de recherche, filtre de statut et tri (nom / statut) sur la liste des jeux
+- Icônes de jeu sur les cartes (extraction exe ou image perso)
+- Icône personnalisée copiée dans `%APPDATA%\SlotKeeper\icons\` + dialogue recadrage / zoom
+- Formulaire **Ajouter / Modifier** : lignes exe / saves avec nom court, parent en muted, badge Principal
+
+### Changed
+
+#### UI
+- Chemins complets masqués sur les cartes (tooltip au survol)
+- Compteurs `+N` retirés ; boutons Sync / Modifier / Retirer sur une seule ligne
+- Boutons d’ajout / retrait alignés dans l’en-tête des sections Exécutables et Sauvegardes
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.20, ou installez `SlotKeeper_setup.exe` 1.0.21
+
 ## 1.0.20 — 2026-12-11
 
 ### Summary

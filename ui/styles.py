@@ -166,6 +166,89 @@ QFrame#gameCard:hover {
     background-color: #1E2430;
 }
 
+QLabel#gameIcon {
+    background: transparent;
+    border: none;
+}
+
+QListWidget#pathList {
+    background-color: #171C24;
+    border: 1px solid #2A3340;
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+}
+
+QListWidget#pathList::item {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    margin: 1px 0;
+}
+
+QListWidget#pathList::item:selected {
+    background-color: #243041;
+}
+
+QListWidget#pathList::item:hover {
+    background-color: #1E2430;
+}
+
+QWidget#pathRow {
+    background: transparent;
+}
+
+QLabel#pathRowTitle {
+    font-size: 13px;
+    font-weight: 600;
+    color: #E8ECF1;
+    background: transparent;
+    border: none;
+}
+
+QLabel#pathRowSub {
+    font-size: 11px;
+    color: #8B97A8;
+    background: transparent;
+    border: none;
+}
+
+QLabel#pathRowBadge {
+    font-size: 10px;
+    font-weight: 600;
+    color: #7EB6FF;
+    background-color: #1A2740;
+    border: 1px solid #2F6FED;
+    border-radius: 6px;
+    padding: 1px 7px;
+}
+
+QPushButton#pathListButton {
+    padding: 6px 10px;
+    font-size: 12px;
+}
+
+QPushButton#sortColumnButton {
+    background-color: transparent;
+    border: 1px solid #2A3340;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #9AA7B8;
+    font-weight: 500;
+}
+
+QPushButton#sortColumnButton:hover {
+    color: #E8ECF1;
+    border-color: #3D4A5C;
+    background-color: #1E2430;
+}
+
+QPushButton#sortColumnButton[sortActive="true"] {
+    color: #E8ECF1;
+    border-color: #2F6FED;
+    background-color: #1A2740;
+}
+
 QFrame#metaPanel {
     background-color: #171C24;
     border: 1px solid #2A3340;
@@ -435,6 +518,89 @@ QFrame#gameCard {
 QFrame#gameCard:hover {
     border-color: #B8C4D2;
     background-color: #FAFBFC;
+}
+
+QLabel#gameIcon {
+    background: transparent;
+    border: none;
+}
+
+QListWidget#pathList {
+    background-color: #F7F9FC;
+    border: 1px solid #D5DCE5;
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+}
+
+QListWidget#pathList::item {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    margin: 1px 0;
+}
+
+QListWidget#pathList::item:selected {
+    background-color: #E8F0FE;
+}
+
+QListWidget#pathList::item:hover {
+    background-color: #EEF2F7;
+}
+
+QWidget#pathRow {
+    background: transparent;
+}
+
+QLabel#pathRowTitle {
+    font-size: 13px;
+    font-weight: 600;
+    color: #1B2430;
+    background: transparent;
+    border: none;
+}
+
+QLabel#pathRowSub {
+    font-size: 11px;
+    color: #6B7A8C;
+    background: transparent;
+    border: none;
+}
+
+QLabel#pathRowBadge {
+    font-size: 10px;
+    font-weight: 600;
+    color: #1B4FBF;
+    background-color: #E8F0FE;
+    border: 1px solid #2F6FED;
+    border-radius: 6px;
+    padding: 1px 7px;
+}
+
+QPushButton#pathListButton {
+    padding: 6px 10px;
+    font-size: 12px;
+}
+
+QPushButton#sortColumnButton {
+    background-color: transparent;
+    border: 1px solid #D5DCE5;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #5B6B7C;
+    font-weight: 500;
+}
+
+QPushButton#sortColumnButton:hover {
+    color: #1B2430;
+    border-color: #B8C4D2;
+    background-color: #EEF2F7;
+}
+
+QPushButton#sortColumnButton[sortActive="true"] {
+    color: #1B2430;
+    border-color: #2F6FED;
+    background-color: #E8F0FE;
 }
 
 QFrame#metaPanel {

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import threading
 from copy import deepcopy
@@ -14,6 +15,7 @@ from typing import Any
 
 APP_NAME = "SlotKeeper"
 CONFIG_FILENAME = "local_machine.json"
+_ICON_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ico", ".gif"}
 
 logger = logging.getLogger("slotkeeper.config")
 
@@ -66,6 +68,92 @@ def get_config_path() -> Path:
 
     base = Path(__file__).resolve().parent.parent
     return base / CONFIG_FILENAME
+
+
+def get_app_data_dir() -> Path:
+    return get_config_path().parent
+
+
+def get_icons_dir() -> Path:
+    path = get_app_data_dir() / "icons"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _safe_icon_stem(game_id: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9._-]+", "-", (game_id or "game").strip()) or "game"
+    return stem[:80]
+
+
+def is_stored_game_icon(path: str | Path) -> bool:
+    try:
+        resolved = Path(expand_env_path(str(path))).resolve()
+        return resolved.is_relative_to(get_icons_dir().resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _clear_icon_ui_cache() -> None:
+    try:
+        from ui.game_icons import clear_icon_cache
+
+        clear_icon_cache()
+    except Exception:
+        pass
+
+
+def delete_stored_game_icon(game_id: str) -> None:
+    """Supprime les copies d'icône AppData pour ce jeu."""
+    stem = _safe_icon_stem(game_id)
+    icons = get_icons_dir()
+    for path in icons.glob(f"{stem}.*"):
+        if path.suffix.lower() in _ICON_SUFFIXES:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Impossible de supprimer l'icône %s : %s", path, exc)
+    _clear_icon_ui_cache()
+
+
+def persist_game_icon(game_id: str, source_path: str) -> str:
+    """
+    Copie l'image dans %APPDATA%\\SlotKeeper\\icons\\{game_id}.ext.
+    Retourne le chemin stocké (absolu), ou "" si source vide.
+    """
+    source_raw = str(source_path or "").strip()
+    if not source_raw:
+        delete_stored_game_icon(game_id)
+        return ""
+
+    source = Path(expand_env_path(source_raw))
+    if not source.is_file():
+        raise FileNotFoundError(f"Image d'icône introuvable : {source}")
+
+    suffix = source.suffix.lower()
+    if suffix not in _ICON_SUFFIXES:
+        raise ValueError(f"Format d'icône non supporté : {suffix or '(sans extension)'}")
+
+    # Déjà la copie AppData de ce jeu → garder
+    if is_stored_game_icon(source):
+        stem = _safe_icon_stem(game_id)
+        if source.stem == stem:
+            return str(source.resolve())
+
+    # Ne pas passer par delete_stored_game_icon (évite double clear cache)
+    stem = _safe_icon_stem(game_id)
+    icons = get_icons_dir()
+    for path in icons.glob(f"{stem}.*"):
+        if path.suffix.lower() in _ICON_SUFFIXES and path.resolve() != source.resolve():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Impossible de supprimer l'icône %s : %s", path, exc)
+
+    dest = icons / f"{stem}{suffix}"
+    if source.resolve() != dest.resolve():
+        shutil.copy2(source, dest)
+    _clear_icon_ui_cache()
+    return str(dest.resolve())
 
 
 def expand_env_path(path: str) -> str:
@@ -345,6 +433,7 @@ class ConfigManager:
         user: str | None = None,
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
+        icon_path: str | None = None,
     ) -> None:
         user = user or self.active_user
         if not user:
@@ -361,6 +450,9 @@ class ConfigManager:
             entry["local_save_mirrors"] = mirrors
         if exes:
             entry["extra_exes"] = exes
+        stored_icon = persist_game_icon(game_id, str(icon_path or "").strip())
+        if stored_icon:
+            entry["icon_path"] = stored_icon
         games[game_id] = entry
         self.save()
 
@@ -368,6 +460,7 @@ class ConfigManager:
         user = user or self.active_user
         games = self.get_installed_games(user)
         if game_id in games:
+            delete_stored_game_icon(game_id)
             del self.data["user_profiles"][user]["installed_games"][game_id]
             self.save()
 
