@@ -112,6 +112,7 @@ jobs:
             --add-data "installer/icon.ico;installer" `
             --add-data "assets/logo-mark-256.png;assets" `
             --add-data "assets/logo.svg;assets" `
+            --add-data "assets/ui;assets/ui" `
             --add-data "ui/locales;ui/locales" `
             --hidden-import=paramiko `
             --hidden-import=psutil `

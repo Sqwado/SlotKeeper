@@ -2,24 +2,75 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import Qt, QPointF
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
 from PySide6.QtWidgets import QApplication
 
 
 def _assets_ui_dir() -> Path:
-    """Dossier des icônes UI (dev + PyInstaller)."""
+    """Dossier des icônes UI (dev, PyInstaller _MEIPASS, ou cache généré)."""
     here = Path(__file__).resolve().parent
-    candidates = [
-        here.parent / "assets" / "ui",
-        Path(getattr(__import__("sys"), "_MEIPASS", here.parent)) / "assets" / "ui",
-    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    candidates: list[Path] = []
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "ui")
+    candidates.append(here.parent / "assets" / "ui")
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "assets" / "ui")
     for path in candidates:
-        if path.is_dir():
+        if path.is_dir() and (path / "chevron-down-dark.png").is_file():
             return path
-    return candidates[0]
+    # Fallback : générer dans %APPDATA%\\SlotKeeper\\ui-icons
+    cache = Path(os.environ.get("APPDATA") or Path.home()) / "SlotKeeper" / "ui-icons"
+    _ensure_control_icons(cache)
+    return cache
+
+
+def _ensure_control_icons(out_dir: Path) -> None:
+    """Crée les PNG chevron/+/- si absents (build CI sans assets/ui)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    specs: list[tuple[str, str, str]] = [
+        ("chevron-down-dark.png", "down", "#C5D0DC"),
+        ("chevron-down-light.png", "down", "#3D4A5C"),
+        ("plus-dark.png", "plus", "#C5D0DC"),
+        ("plus-light.png", "plus", "#3D4A5C"),
+        ("minus-dark.png", "minus", "#C5D0DC"),
+        ("minus-light.png", "minus", "#3D4A5C"),
+    ]
+    for name, kind, color in specs:
+        path = out_dir / name
+        if path.is_file():
+            continue
+        _write_icon_png(path, kind, color)
+
+
+def _write_icon_png(path: Path, kind: str, color: str, size: int = 16) -> None:
+    img = QImage(size, size, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.9)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    m = size / 2
+    if kind == "down":
+        painter.drawPolyline(
+            [QPointF(m - 4.2, m - 1.6), QPointF(m, m + 2.6), QPointF(m + 4.2, m - 1.6)]
+        )
+    elif kind == "plus":
+        a = 4.2
+        painter.drawLine(QPointF(m - a, m), QPointF(m + a, m))
+        painter.drawLine(QPointF(m, m - a), QPointF(m, m + a))
+    elif kind == "minus":
+        a = 4.2
+        painter.drawLine(QPointF(m - a, m), QPointF(m + a, m))
+    painter.end()
+    img.save(str(path))
 
 
 def _qss_url(path: Path) -> str:

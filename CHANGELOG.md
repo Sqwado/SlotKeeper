@@ -2,6 +2,22 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.7 — 2026-12-11
+
+### Summary
+
+> - Correctif UI : flèches des listes et +/− des champs numériques de nouveau visibles dans les builds Release.
+
+### Fixed
+
+#### Interface / Packaging
+- `assets/ui` emballé dans le workflow GitHub Release (PyInstaller `--add-data`)
+- Fallback : génération des icônes dans `%APPDATA%\\SlotKeeper\\ui-icons` si absentes du bundle
+
+### Install
+
+1. Acceptez la MAJ in-app, ou installez `SlotKeeper_setup.exe` depuis cette Release
+
 ## 1.0.6 — 2026-12-11
 
 ### Summary
