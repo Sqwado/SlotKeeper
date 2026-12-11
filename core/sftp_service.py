@@ -15,6 +15,7 @@ from core.config_manager import APP_NAME, expand_env_path
 
 
 ProgressCallback = Callable[[str, int, int], None]
+DEFAULT_GAME_ICON_FILE = "icon.png"
 
 
 def _is_enoent(exc: BaseException) -> bool:
@@ -601,7 +602,13 @@ class SftpService:
         return f"{self.game_dir_path(username, game_id)}/archive"
 
     def game_icon_path(
-        self, username: str, game_id: str, icon_file: str = "icon.png"
+        self,
+        username: str,
+        game_id: str,
+        icon_file: str = DEFAULT_GAME_ICON_FILE,
     ) -> str:
-        name = Path(str(icon_file or "icon.png").strip()).name or "icon.png"
+        name = (
+            Path(str(icon_file or DEFAULT_GAME_ICON_FILE).strip()).name
+            or DEFAULT_GAME_ICON_FILE
+        )
         return f"{self.game_dir_path(username, game_id).rstrip('/')}/{name}"

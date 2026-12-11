@@ -155,7 +155,10 @@ class ConnectAndRefreshWorker(QThread):
                 )
             self.progress.emit("Synchronisation des icônes…")
             from core.icon_sync import sync_icons_from_catalog
+            from ui.game_icons import materialize_missing_installed_icons
 
+            # Extrait / persiste les icônes locales (exe/sidecar) avant push Cloud
+            materialize_missing_installed_icons(self.config, username)
             # Inclut les jeux Cloud non liés : download + auto-update AppData
             icon_paths = sync_icons_from_catalog(
                 sftp, self.config, catalog, username

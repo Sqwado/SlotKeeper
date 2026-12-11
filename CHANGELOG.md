@@ -2,6 +2,20 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.25 — 2026-12-11
+
+### Summary
+
+> - Langue « Système » fiable sous Windows ; icônes des jeux déjà liés poussées automatiquement vers le Cloud.
+
+### Fixed
+
+#### i18n
+- Détection langue d’affichage Windows (API UI + `uiLanguages` Qt), plus robuste qu’un simple `QLocale.Language`
+
+#### Sync
+- Matérialisation des icônes depuis exe/sidecar au refresh, puis upload `icon.*` + `icon_file` catalogue pour les jeux déjà en place
+
 ## 1.0.24 — 2026-12-11
 
 ### Summary

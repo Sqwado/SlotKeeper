@@ -72,12 +72,89 @@ def _load_language(lang: str) -> dict[str, str]:
     return data
 
 
-def system_language() -> str:
-    """Retourne 'fr' ou 'en' selon la locale Windows / Qt."""
-    lang = QLocale.system().language()
+def _code_from_tag(tag: str | None) -> str | None:
+    """Mappe une étiquette BCP-47 / locale (fr-FR, fr_FR, French…) vers fr|en."""
+    raw = (tag or "").strip().lower().replace("_", "-")
+    if not raw:
+        return None
+    primary = raw.split("-", 1)[0]
+    if primary == "fr" or raw.startswith("french"):
+        return "fr"
+    if primary == "en" or raw.startswith("english"):
+        return "en"
+    return None
+
+
+def _windows_ui_language() -> str | None:
+    """Langue d'affichage Windows (plus fiable que QLocale seul, surtout en exe figé)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+
+    # LANGID primaire : 0x0C = French, 0x09 = English
+    try:
+        langid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+        primary = langid & 0x3FF
+        if primary == 0x0C:
+            return "fr"
+        if primary == 0x09:
+            return "en"
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    # Liste préférée (ex. fr-FR\0en-US\0\0)
+    try:
+        kernel32 = ctypes.windll.kernel32
+        mui_language_name = 0x8
+        num = wintypes.ULONG()
+        size = wintypes.ULONG(0)
+        get_langs = kernel32.GetUserPreferredUILanguages
+        if not get_langs(mui_language_name, ctypes.byref(num), None, ctypes.byref(size)):
+            return None
+        if size.value <= 1:
+            return None
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not get_langs(mui_language_name, ctypes.byref(num), buf, ctypes.byref(size)):
+            return None
+        first = buf.value.split("\0", 1)[0]
+        return _code_from_tag(first)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _qt_ui_language() -> str | None:
+    """Détection via QLocale : uiLanguages, puis name/bcp47, puis Language enum."""
+    loc = QLocale.system()
+
+    for tag in loc.uiLanguages():
+        code = _code_from_tag(str(tag))
+        if code:
+            return code
+
+    for tag in (loc.name(), loc.bcp47Name()):
+        code = _code_from_tag(str(tag))
+        if code:
+            return code
+
+    lang = loc.language()
     if lang == QLocale.Language.French:
         return "fr"
-    return "en"
+    if lang == QLocale.Language.English:
+        return "en"
+    return None
+
+
+def system_language() -> str:
+    """Retourne 'fr' ou 'en' selon la langue d'affichage système."""
+    for detector in (_windows_ui_language, _qt_ui_language):
+        code = detector()
+        if code in SUPPORTED:
+            return code
+    return DEFAULT_LANG
 
 
 def resolve_language(preference: str | None) -> str:
