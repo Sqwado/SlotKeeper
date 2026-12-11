@@ -63,10 +63,14 @@ def write_update_json(
     installer_url = (
         f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper_setup.exe"
     )
+    portable_url = (
+        f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper.exe"
+    )
     payload = {
         "latest_version": version,
         "description": changelog.strip() or f"SlotKeeper {version}",
         "installer_url": installer_url,
+        "portable_url": portable_url,
         "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
         "features": {},
     }

@@ -28,7 +28,12 @@ from PySide6.QtWidgets import (
 from core.config_manager import ConfigManager
 from core.process_watcher import ProcessWatcher
 from core.sync_engine import CompareResult, SyncDecision
-from core.updater import UpdateCheckWorker, UpdateInfo, prompt_and_install_update
+from core.updater import (
+    UpdateCheckWorker,
+    UpdateInfo,
+    handoff_and_quit,
+    prompt_and_prepare_update,
+)
 from core.version import APP_VERSION, GITHUB_REPO
 from core.workers import (
     ConnectAndRefreshWorker,
@@ -377,15 +382,31 @@ class MainWindow(QMainWindow):
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
-        download_worker = prompt_and_install_update(self, info)
-        if download_worker is None:
+        # Flux launcher : préparer pendant que l'app reste ouverte, puis handoff
+        script = prompt_and_prepare_update(self, info)
+        if script is None:
+            self.statusBar().showMessage("Mise à jour annulée")
             return
-        self._keep_worker(download_worker)
-        self.statusBar().showMessage("Téléchargement de la mise à jour…")
-        download_worker.finished_error.connect(
-            lambda err: QMessageBox.critical(self, "Mise à jour", f"Échec : {err}")
-        )
-        download_worker.start()
+        self._apply_prepared_update(script)
+
+    def _apply_prepared_update(self, script) -> None:
+        """Lance le helper externe puis quitte proprement (pas os._exit)."""
+        self.statusBar().showMessage("Installation de la mise à jour…")
+        try:
+            handoff_and_quit(script)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Mise à jour", f"Impossible de démarrer l'installateur : {exc}")
+            return
+        # Quit propre : laisse PyInstaller nettoyer _MEI avant le swap
+        self._quit_requested = True
+        try:
+            self.watcher.stop()
+            self.watcher.wait(2000)
+        except Exception:
+            pass
+        self.tray.hide()
+        self.hide()
+        QTimer.singleShot(200, lambda: QApplication.instance().quit())
 
     def _on_up_to_date(self, latest: str, manual: bool = False) -> None:
         self.statusBar().showMessage(f"À jour (v{APP_VERSION})")

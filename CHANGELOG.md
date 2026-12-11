@@ -2,6 +2,26 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.8 — 2026-12-11
+
+### Summary
+
+> - Auto-update entièrement refait (style launcher) : préparation pendant que l’app reste ouverte, puis fermeture / réouverture à jour — plus de crash `python313.dll`.
+
+### Changed
+
+#### Updates
+- Flux prepare → handoff → apply → relaunch (plus d’installation depuis le worker pendant que le process vit)
+- Préférence swap portable `SlotKeeper.exe` (évite Inno + Job Object PyInstaller)
+- Staging dans `%LOCALAPPDATA%\SlotKeeper\updates` + helper `apply_update.cmd` hors Job Object
+- Dialogue de progression pendant le téléchargement ; quit propre (`QApplication.quit`) avant le remplacement
+- `update.json` publie aussi `portable_url`
+
+### Install
+
+1. Si vous êtes encore sur 1.0.6/1.0.7 et que la MAJ in-app plante : installez **une fois** `SlotKeeper_setup.exe` à la main
+2. Ensuite les MAJ in-app suivront le nouveau flux launcher
+
 ## 1.0.7 — 2026-12-11
 
 ### Summary
