@@ -46,23 +46,31 @@ class CatalogService:
         data.setdefault("games", {})
         return data
 
+    def _reject_empty_overwrite(self, username: str, catalog: dict[str, Any]) -> None:
+        if catalog.get("games"):
+            return
+        path = self.sftp.catalog_path(username)
+        if not self.sftp.exists(path):
+            return
+        current = self.sftp.read_text(path)
+        if not current.strip():
+            return
+        try:
+            existing = json.loads(current)
+        except json.JSONDecodeError:
+            return
+        if existing.get("games"):
+            raise RuntimeError(
+                "Refus d'écrire un catalogue vide par-dessus un catalogue non vide."
+            )
+
     def write_catalog(self, username: str, catalog: dict[str, Any]) -> None:
         # Refuse d'écraser un catalogue réel avec un snapshot vide issu d'une lecture foireuse
         if catalog.pop("_empty_read", False):
             raise RuntimeError(
                 "Catalogue distant temporairement illisible — réessayez dans un instant."
             )
-        if not catalog.get("games") and self.sftp.exists(self.sftp.catalog_path(username)):
-            current = self.sftp.read_text(self.sftp.catalog_path(username))
-            if current.strip():
-                try:
-                    existing = json.loads(current)
-                    if existing.get("games"):
-                        raise RuntimeError(
-                            "Refus d'écrire un catalogue vide par-dessus un catalogue non vide."
-                        )
-                except json.JSONDecodeError:
-                    pass
+        self._reject_empty_overwrite(username, catalog)
         path = self.sftp.catalog_path(username)
         payload = json.dumps(catalog, indent=2, ensure_ascii=False)
         self.sftp.write_text(path, payload)
@@ -123,29 +131,49 @@ class CatalogService:
         return expand_env_path(template_path)
 
     @staticmethod
-    def _hex_profile_alternatives(path: Path) -> list[str]:
-        parts = list(path.parts)
-        id_indexes = [i for i, part in enumerate(parts) if HEX_ID_RE.match(part)]
-        alternatives: list[str] = []
-        for idx in id_indexes:
-            parent = Path(*parts[:idx]) if idx > 0 else Path(parts[0])
-            if not parent.exists() or not parent.is_dir():
-                continue
-            suffix = Path(*parts[idx + 1 :]) if idx + 1 < len(parts) else Path()
-            for child in parent.iterdir():
-                if not child.is_dir() or not HEX_ID_RE.match(child.name):
-                    continue
-                candidate = child / suffix if str(suffix) else child
-                if candidate.exists():
-                    alternatives.append(str(candidate))
+    def _unique_paths(paths: list[str]) -> list[str]:
         seen: set[str] = set()
         unique: list[str] = []
-        for item in alternatives:
+        for item in paths:
             key = item.lower()
-            if key not in seen:
-                seen.add(key)
-                unique.append(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
         return unique
+
+    @staticmethod
+    def _hex_id_parent_suffix(parts: list[str], idx: int) -> tuple[Path, Path] | None:
+        parent = Path(*parts[:idx]) if idx > 0 else Path(parts[0])
+        if not parent.exists() or not parent.is_dir():
+            return None
+        suffix = Path(*parts[idx + 1 :]) if idx + 1 < len(parts) else Path()
+        return parent, suffix
+
+    @staticmethod
+    def _hex_candidates_at(parent: Path, suffix: Path) -> list[str]:
+        found: list[str] = []
+        for child in parent.iterdir():
+            if not child.is_dir() or not HEX_ID_RE.match(child.name):
+                continue
+            candidate = child / suffix if str(suffix) else child
+            if candidate.exists():
+                found.append(str(candidate))
+        return found
+
+    @staticmethod
+    def _hex_profile_alternatives(path: Path) -> list[str]:
+        parts = list(path.parts)
+        alternatives: list[str] = []
+        for idx, part in enumerate(parts):
+            if not HEX_ID_RE.match(part):
+                continue
+            pair = CatalogService._hex_id_parent_suffix(parts, idx)
+            if pair is None:
+                continue
+            parent, suffix = pair
+            alternatives.extend(CatalogService._hex_candidates_at(parent, suffix))
+        return CatalogService._unique_paths(alternatives)
 
     @staticmethod
     def _fallback_missing_path(path: Path, result: dict[str, Any]) -> dict[str, Any]:

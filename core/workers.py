@@ -14,6 +14,33 @@ from core.sync_engine import SyncDecision, SyncEngine
 DEFAULT_REMOTE_ROOT = "/saves"
 
 
+def connection_info_from_config(config: ConfigManager) -> SftpConnectionInfo:
+    """Construit SftpConnectionInfo depuis la config (évite le bloc dupliqué)."""
+    sftp_cfg = config.sftp
+    return SftpConnectionInfo(
+        host=sftp_cfg["host"],
+        port=int(sftp_cfg.get("port", 22)),
+        username=sftp_cfg["username"],
+        private_key_path=sftp_cfg.get("private_key_path", ""),
+        passphrase=sftp_cfg.get("passphrase", ""),
+        remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
+    )
+
+
+def _comparison_error_payload(game_id: str, exc: Exception) -> dict[str, Any]:
+    return {
+        "game_id": game_id,
+        "result": "different",
+        "error": str(exc),
+        "local": {},
+        "cloud": {},
+        "local_size_label": "—",
+        "cloud_size_label": "—",
+        "local_mtime_label": "—",
+        "cloud_mtime_label": "—",
+    }
+
+
 class TestConnectionWorker(QThread):
     finished_ok = Signal(str)
     finished_error = Signal(str)
@@ -59,15 +86,7 @@ class ConnectAndRefreshWorker(QThread):
                 for game_id, local_info in installed.items()
             }
 
-            sftp_cfg = self.config.sftp
-            info = SftpConnectionInfo(
-                host=sftp_cfg["host"],
-                port=int(sftp_cfg.get("port", 22)),
-                username=sftp_cfg["username"],
-                private_key_path=sftp_cfg.get("private_key_path", ""),
-                passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
-            )
+            info = connection_info_from_config(self.config)
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
 
@@ -91,17 +110,7 @@ class ConnectAndRefreshWorker(QThread):
                     )
                     comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
                 except Exception as exc:  # noqa: BLE001
-                    comparisons[game_id] = {
-                        "game_id": game_id,
-                        "result": "different",
-                        "error": str(exc),
-                        "local": {},
-                        "cloud": {},
-                        "local_size_label": "—",
-                        "cloud_size_label": "—",
-                        "local_mtime_label": "—",
-                        "cloud_mtime_label": "—",
-                    }
+                    comparisons[game_id] = _comparison_error_payload(game_id, exc)
                     self.progress.emit(f"Erreur {game_id} : {exc}")
 
             unlinked = catalog_svc.get_unlinked_games(
@@ -148,15 +157,7 @@ class SyncActionWorker(QThread):
     def run(self) -> None:
         sftp = SftpService()
         try:
-            sftp_cfg = self.config.sftp
-            info = SftpConnectionInfo(
-                host=sftp_cfg["host"],
-                port=int(sftp_cfg.get("port", 22)),
-                username=sftp_cfg["username"],
-                private_key_path=sftp_cfg.get("private_key_path", ""),
-                passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
-            )
+            info = connection_info_from_config(self.config)
             self.progress.emit(self.game_id, "Connexion…")
             sftp.connect(info)
 
@@ -228,15 +229,7 @@ class PublishGameWorker(QThread):
                 user=username,
             )
 
-            sftp_cfg = self.config.sftp
-            info = SftpConnectionInfo(
-                host=sftp_cfg["host"],
-                port=int(sftp_cfg.get("port", 22)),
-                username=sftp_cfg["username"],
-                private_key_path=sftp_cfg.get("private_key_path", ""),
-                passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
-            )
+            info = connection_info_from_config(self.config)
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
 
@@ -314,15 +307,7 @@ class LinkCloudGameWorker(QThread):
                 self.finished_ok.emit(self.game_id)
                 return
 
-            sftp_cfg = self.config.sftp
-            info = SftpConnectionInfo(
-                host=sftp_cfg["host"],
-                port=int(sftp_cfg.get("port", 22)),
-                username=sftp_cfg["username"],
-                private_key_path=sftp_cfg.get("private_key_path", ""),
-                passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
-            )
+            info = connection_info_from_config(self.config)
             self.progress.emit("Téléchargement Cloud…")
             sftp.connect(info)
             sync = SyncEngine(sftp)

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import sys
 from pathlib import Path
 
@@ -16,32 +14,34 @@ from bump_version import bump_all, normalize_version  # noqa: E402
 VERSION_FILE = ROOT / "core" / "version.py"
 
 
+def _replace_assignment_line(lines: list[str], name: str, replacement: list[str]) -> bool:
+    """Remplace la première ligne `name = ...` par `replacement` (sans regex)."""
+    prefix = f"{name} ="
+    for index, line in enumerate(lines):
+        if line.startswith(prefix) or line.startswith(f"{name}="):
+            lines[index : index + 1] = replacement
+            return True
+    return False
+
+
 def patch_github_repo(repo: str) -> None:
     """Fige owner/repo dans version.py pour l'auto-update du binaire."""
-    text = VERSION_FILE.read_text(encoding="utf-8")
-    text, n = re.subn(
-        r"^_DEFAULT_GITHUB_REPO\s*=\s*[^\n]*$",
-        f'_DEFAULT_GITHUB_REPO = "{repo}"',
-        text,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    if n != 1:
-        # Ancien format (une seule ligne GITHUB_REPO = ...)
-        text, n = re.subn(
-            r"^GITHUB_REPO\s*=\s*[^\n]*$",
-            f'_DEFAULT_GITHUB_REPO = "{repo}"\n'
-            f"GITHUB_REPO = (\n"
-            f'    os.environ.get("SLOTKEEPER_GITHUB_REPO", _DEFAULT_GITHUB_REPO).strip() '
-            f"or _DEFAULT_GITHUB_REPO\n"
-            f")",
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    if n != 1:
+    lines = VERSION_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
+    new_default = [f'_DEFAULT_GITHUB_REPO = "{repo}"\n']
+    if _replace_assignment_line(lines, "_DEFAULT_GITHUB_REPO", new_default):
+        VERSION_FILE.write_text("".join(lines), encoding="utf-8", newline="\n")
+        return
+    # Ancien format (une seule ligne GITHUB_REPO = ...)
+    replacement = [
+        f'_DEFAULT_GITHUB_REPO = "{repo}"\n',
+        "GITHUB_REPO = (\n",
+        '    os.environ.get("SLOTKEEPER_GITHUB_REPO", _DEFAULT_GITHUB_REPO).strip() '
+        "or _DEFAULT_GITHUB_REPO\n",
+        ")\n",
+    ]
+    if not _replace_assignment_line(lines, "GITHUB_REPO", replacement):
         raise RuntimeError("GITHUB_REPO / _DEFAULT_GITHUB_REPO introuvable dans core/version.py")
-    VERSION_FILE.write_text(text, encoding="utf-8", newline="\n")
+    VERSION_FILE.write_text("".join(lines), encoding="utf-8", newline="\n")
 
 
 def _safe_path_under_root(path: str | Path, *, allowed_root: Path | None = None) -> Path:

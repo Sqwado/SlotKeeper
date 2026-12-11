@@ -70,6 +70,12 @@ class SettingsDialog(QDialog):
         self._key_label = QLabel()
         self._pass_label = QLabel()
         self._root_label = QLabel()
+        self._host_label.setBuddy(self.host_edit)
+        self._port_label.setBuddy(self.port_spin)
+        self._user_label.setBuddy(self.user_edit)
+        self._key_label.setBuddy(self.key_edit)
+        self._pass_label.setBuddy(self.passphrase_edit)
+        self._root_label.setBuddy(self.root_edit)
 
         sftp_form.addRow(self._host_label, self.host_edit)
         sftp_form.addRow(self._port_label, self.port_spin)
@@ -99,6 +105,7 @@ class SettingsDialog(QDialog):
         profile_form.setContentsMargins(0, 0, 0, 0)
         self.active_user_edit = QLineEdit(config.active_user)
         self._active_user_label = QLabel()
+        self._active_user_label.setBuddy(self.active_user_edit)
         profile_form.addRow(self._active_user_label, self.active_user_edit)
         self.profile_box.addWidget(profile_host)
         root.addWidget(self.profile_box)
@@ -128,6 +135,8 @@ class SettingsDialog(QDialog):
 
         self._theme_label = QLabel()
         self._lang_label = QLabel()
+        self._theme_label.setBuddy(self.theme_combo)
+        self._lang_label.setBuddy(self.lang_combo)
         appearance_form.addRow(self._theme_label, self.theme_combo)
         appearance_form.addRow(self._lang_label, self.lang_combo)
         self.appearance_box.addWidget(appearance_host)
@@ -154,6 +163,7 @@ class SettingsDialog(QDialog):
         self.archives_spin = QSpinBox()
         self.archives_spin.setRange(0, 50)
         self.archives_spin.setValue(int(settings.get("max_remote_archives", 5)))
+        self.archives_label.setBuddy(self.archives_spin)
         archives_row.addWidget(self.archives_spin)
         archives_row.addStretch(1)
 

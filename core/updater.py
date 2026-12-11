@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import http.client
 
@@ -49,6 +48,10 @@ logger = logging.getLogger("slotkeeper.updater")
 
 USER_AGENT = f"SlotKeeper/{APP_VERSION}"
 PORTABLE_ASSET_NAME = "SlotKeeper.exe"
+MSG_DOWNLOAD_CANCELLED = "Téléchargement annulé."
+FALLBACK_SETUP_LABEL = ":fallback_setup"
+SHELL_EXECUTE_SW_HIDE = 0
+UPDATE_DIALOG_TITLE = "Mise à jour"
 # Clé désinstall Inno (AppId + _is1) — HKCU car PrivilegesRequired=lowest
 INNO_UNINSTALL_KEY = (
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall"
@@ -156,7 +159,7 @@ def _stream_to_partial(
     with tmp.open("wb") as handle:
         while True:
             if should_abort and should_abort():
-                raise RuntimeError("Téléchargement annulé.")
+                raise RuntimeError(MSG_DOWNLOAD_CANCELLED)
             chunk = response.read(1024 * 64)
             if not chunk:
                 break
@@ -199,7 +202,7 @@ def _http_download(
             )
             _validate_download(tmp, total=total, done=done, expected_sha256=expected_sha256)
             tmp.replace(dest)
-        except (RuntimeError, OSError, HTTPError, URLError):
+        except (RuntimeError, OSError):
             if tmp.exists():
                 try:
                     tmp.unlink()
@@ -233,8 +236,8 @@ def _description_from_update_json(data: dict[str, Any]) -> str:
 def _portable_url_from_installer(installer_url: str) -> str:
     if INSTALLER_ASSET_NAME in installer_url:
         return installer_url.replace(INSTALLER_ASSET_NAME, PORTABLE_ZIP_ASSET_NAME)
-    if installer_url.endswith("SlotKeeper.exe"):
-        return installer_url[: -len("SlotKeeper.exe")] + PORTABLE_ZIP_ASSET_NAME
+    if installer_url.endswith(PORTABLE_ASSET_NAME):
+        return installer_url[: -len(PORTABLE_ASSET_NAME)] + PORTABLE_ZIP_ASSET_NAME
     return ""
 
 
@@ -249,20 +252,25 @@ def _rewrite_asset_url(url: str) -> str:
     return f"{base}/{name}"
 
 
+def _urls_from_update_json(data: dict[str, Any]) -> tuple[str, str] | None:
+    installer = _rewrite_asset_url(str(data.get("installer_url") or "").strip())
+    portable_raw = str(data.get("portable_url") or "").strip()
+    portable = _rewrite_asset_url(portable_raw or _portable_url_from_installer(installer))
+    if not (installer or portable):
+        return None
+    return installer, portable
+
+
 def _info_from_update_json(data: dict[str, Any]) -> UpdateInfo | None:
     latest_raw = str(data.get("latest_version") or "").strip()
     if not latest_raw or not is_valid_version(latest_raw):
         return None
-    latest = normalize_semver(latest_raw)
-    installer = _rewrite_asset_url(str(data.get("installer_url") or "").strip())
-    portable = str(data.get("portable_url") or "").strip()
-    if not portable:
-        portable = _portable_url_from_installer(installer)
-    portable = _rewrite_asset_url(portable)
-    if not (installer or portable):
+    urls = _urls_from_update_json(data)
+    if urls is None:
         return None
+    installer, portable = urls
     return UpdateInfo(
-        latest_version=latest,
+        latest_version=normalize_semver(latest_raw),
         installer_url=installer,
         portable_url=portable,
         description=_description_from_update_json(data),
@@ -273,27 +281,31 @@ def _info_from_update_json(data: dict[str, Any]) -> UpdateInfo | None:
     )
 
 
+def _asset_urls_from_release(release: dict[str, Any]) -> tuple[str, str]:
+    installer_url = ""
+    portable_url = ""
+    portable_names = {PORTABLE_ZIP_ASSET_NAME.lower(), PORTABLE_ASSET_NAME.lower()}
+    for asset in release.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        lower = str(asset.get("name") or "").lower()
+        url = str(asset.get("browser_download_url") or "")
+        if lower == INSTALLER_ASSET_NAME.lower():
+            installer_url = url
+        elif lower in portable_names:
+            portable_url = url
+    return installer_url, portable_url
+
+
 def _info_from_github_release(release: dict[str, Any]) -> UpdateInfo | None:
     tag_raw = str(release.get("tag_name") or "").lstrip("vV")
     if not is_valid_version(tag_raw):
         return None
-    tag = normalize_semver(tag_raw)
-    installer_url = ""
-    portable_url = ""
-    for asset in release.get("assets") or []:
-        if not isinstance(asset, dict):
-            continue
-        name = str(asset.get("name") or "")
-        url = str(asset.get("browser_download_url") or "")
-        lower = name.lower()
-        if lower == INSTALLER_ASSET_NAME.lower():
-            installer_url = url
-        elif lower in (PORTABLE_ZIP_ASSET_NAME.lower(), PORTABLE_ASSET_NAME.lower()):
-            portable_url = url
+    installer_url, portable_url = _asset_urls_from_release(release)
     if not installer_url and not portable_url:
         return None
     return UpdateInfo(
-        latest_version=tag,
+        latest_version=normalize_semver(tag_raw),
         installer_url=_rewrite_asset_url(installer_url),
         portable_url=_rewrite_asset_url(
             portable_url or _portable_url_from_installer(installer_url)
@@ -304,40 +316,46 @@ def _info_from_github_release(release: dict[str, Any]) -> UpdateInfo | None:
     )
 
 
+def _fetch_from_base_url(base: str) -> UpdateInfo | None:
+    try:
+        return _info_from_update_json(_http_get_json(f"{base}/{UPDATE_JSON_ASSET_NAME}"))
+    except _FETCH_ERRORS as exc:
+        logger.warning("Feed local indisponible (%s)", exc)
+        return None
+
+
+def _fetch_github_update_json(repo: str) -> UpdateInfo | None:
+    try:
+        return _info_from_update_json(_http_get_json(github_latest_update_json_url(repo)))
+    except _FETCH_ERRORS as exc:
+        logger.info("update.json indisponible (%s) — fallback API releases", exc)
+        return None
+
+
+def _fetch_github_release(repo: str) -> UpdateInfo | None:
+    try:
+        release = _http_get_json(github_api_latest_release_url(repo))
+    except _FETCH_ERRORS as exc:
+        logger.warning("Impossible de joindre GitHub Releases : %s", exc)
+        return None
+    info = _info_from_github_release(release)
+    if info is None:
+        logger.warning("Release GitHub sans assets exploitables")
+    return info
+
+
 def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
     """Récupère la dernière release (update.json, sinon API GitHub)."""
     base = update_base_url()
     if base:
-        try:
-            info = _info_from_update_json(_http_get_json(f"{base}/{UPDATE_JSON_ASSET_NAME}"))
-            if info is not None:
-                return info
-        except _FETCH_ERRORS as exc:
-            logger.warning("Feed local indisponible (%s)", exc)
-            return None
+        return _fetch_from_base_url(base)
 
     repo = (repo or GITHUB_REPO).strip()
     if not repo or "/" not in repo:
         logger.warning("GITHUB_REPO non configuré — skip auto-update")
         return None
 
-    try:
-        info = _info_from_update_json(_http_get_json(github_latest_update_json_url(repo)))
-        if info is not None:
-            return info
-    except _FETCH_ERRORS as exc:
-        logger.info("update.json indisponible (%s) — fallback API releases", exc)
-
-    try:
-        release = _http_get_json(github_api_latest_release_url(repo))
-    except _FETCH_ERRORS as exc:
-        logger.warning("Impossible de joindre GitHub Releases : %s", exc)
-        return None
-
-    info = _info_from_github_release(release)
-    if info is None:
-        logger.warning("Release GitHub sans assets exploitables")
-    return info
+    return _fetch_github_update_json(repo) or _fetch_github_release(repo)
 
 
 def installed_exe_path() -> Path:
@@ -347,7 +365,7 @@ def installed_exe_path() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable)
     local = os.environ.get("LOCALAPPDATA", "")
-    return Path(local) / "Programs" / "SlotKeeper" / "SlotKeeper.exe"
+    return Path(local) / "Programs" / "SlotKeeper" / PORTABLE_ASSET_NAME
 
 
 def _inno_install_dir() -> Path | None:
@@ -380,34 +398,43 @@ def resolve_install_dir() -> Path:
     return resolve_update_target().parent
 
 
-def cleanup_old_staging(keep_version: str = "") -> None:
-    """Purge les vieux dossiers de staging (garde la version courante si fournie)."""
-    root = updates_dir()
-    keep_names = set()
-    if keep_version and _VERSION_SAFE_RE.match(keep_version):
-        keep_names.add(f"SlotKeeper-{keep_version}")
-        keep_names.add(f"prepared-{keep_version}")
-    for child in root.iterdir():
-        try:
-            if not child.is_dir():
-                continue
-            if child.name in keep_names:
-                continue
-            if child.name.startswith("SlotKeeper-") or child.name.startswith("prepared-"):
-                shutil.rmtree(child, ignore_errors=True)
-            for partial in child.glob("*.partial") if child.is_dir() else []:
-                partial.unlink(missing_ok=True)
-        except OSError:
-            continue
-    for partial in root.glob("*.partial"):
+def _staging_keep_names(keep_version: str) -> set[str]:
+    if not keep_version or not _VERSION_SAFE_RE.match(keep_version):
+        return set()
+    return {f"SlotKeeper-{keep_version}", f"prepared-{keep_version}"}
+
+
+def _is_staging_dir(name: str) -> bool:
+    return name.startswith(("SlotKeeper-", "prepared-"))
+
+
+def _unlink_partials(folder: Path) -> None:
+    for partial in folder.glob("*.partial"):
         try:
             partial.unlink(missing_ok=True)
         except OSError:
             pass
 
 
+def cleanup_old_staging(keep_version: str = "") -> None:
+    """Purge les vieux dossiers de staging (garde la version courante si fournie)."""
+    root = updates_dir()
+    keep_names = _staging_keep_names(keep_version)
+    for child in root.iterdir():
+        try:
+            if not child.is_dir() or child.name in keep_names:
+                continue
+            if _is_staging_dir(child.name):
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.is_dir():
+                _unlink_partials(child)
+        except OSError:
+            continue
+    _unlink_partials(root)
+
+
 def _extract_zip_to_prepared(zip_path: Path, prepared: Path) -> Path:
-    """Extrait le zip onedir dans prepared/ et retourne la racine contenant SlotKeeper.exe."""
+    """Extrait le zip onedir dans prepared/ et retourne la racine contenant l'exe."""
     if prepared.exists():
         shutil.rmtree(prepared, ignore_errors=True)
     prepared.mkdir(parents=True, exist_ok=True)
@@ -423,7 +450,7 @@ def _extract_zip_to_prepared(zip_path: Path, prepared: Path) -> Path:
     for candidate in prepared.rglob(PORTABLE_ASSET_NAME):
         if candidate.is_file():
             return candidate.parent
-    raise RuntimeError("Archive portable invalide : SlotKeeper.exe introuvable.")
+    raise RuntimeError(f"Archive portable invalide : {PORTABLE_ASSET_NAME} introuvable.")
 
 
 def write_pending_update(info: UpdateInfo, script: Path) -> None:
@@ -529,7 +556,7 @@ def _cmd_fast_path_lines(log: str, prepared: str, install_dir: str, new_version:
 
 def _cmd_setup_lines(log: str, setup: str, install_dir: str) -> list[str]:
     return [
-        ":fallback_setup",
+        FALLBACK_SETUP_LABEL,
         f'if not exist "{setup}" (',
         f'  echo setup missing>>"{log}"',
         "  goto relaunch",
@@ -608,6 +635,27 @@ def _cmd_relaunch_lines(log: str, target: str) -> list[str]:
     return lines
 
 
+def _cmd_apply_body_lines(
+    *,
+    log: str,
+    prepared_dir: Path | None,
+    staged_setup: Path | None,
+    install_dir: str,
+    new_version: str,
+) -> list[str]:
+    if prepared_dir is not None:
+        lines = _cmd_fast_path_lines(log, str(prepared_dir), install_dir, new_version)
+        if staged_setup is not None:
+            return lines + _cmd_setup_lines(log, str(staged_setup), install_dir)
+        return lines + [FALLBACK_SETUP_LABEL, f'echo no setup fallback>>"{log}"']
+    if staged_setup is not None:
+        return [
+            FALLBACK_SETUP_LABEL,
+            *_cmd_setup_lines(log, str(staged_setup), install_dir)[1:],
+        ]
+    return [f'echo nothing to apply>>"{log}"']
+
+
 def _write_apply_script(
     *,
     prepared_dir: Path | None,
@@ -632,24 +680,15 @@ def _write_apply_script(
         f'echo staged_setup={staged_setup or ""}>>"{log}"',
         f'echo target={target}>>"{log}"',
         *_cmd_wait_lines(log, app_pid),
+        *_cmd_apply_body_lines(
+            log=log,
+            prepared_dir=prepared_dir,
+            staged_setup=staged_setup,
+            install_dir=install_dir,
+            new_version=new_version,
+        ),
+        *_cmd_relaunch_lines(log, target),
     ]
-    if prepared_dir is not None:
-        lines += _cmd_fast_path_lines(log, str(prepared_dir), install_dir, new_version)
-        if staged_setup is not None:
-            lines += _cmd_setup_lines(log, str(staged_setup), install_dir)
-        else:
-            lines += [
-                ":fallback_setup",
-                f'echo no setup fallback>>"{log}"',
-            ]
-    elif staged_setup is not None:
-        lines += [
-            ":fallback_setup",
-            *_cmd_setup_lines(log, str(staged_setup), install_dir)[1:],
-        ]
-    else:
-        lines += [f'echo nothing to apply>>"{log}"']
-    lines += _cmd_relaunch_lines(log, target)
     text = "\r\n".join(lines) + "\r\n"
     try:
         script.write_bytes(text.encode("mbcs", errors="replace"))
@@ -714,8 +753,11 @@ def spawn_apply_helper(script: Path) -> None:
     try:
         import ctypes
 
-        # SW_HIDE = 0
-        rc = int(ctypes.windll.shell32.ShellExecuteW(None, "open", script_s, None, None, 0))
+        rc = int(
+            ctypes.windll.shell32.ShellExecuteW(
+                None, "open", script_s, None, None, SHELL_EXECUTE_SW_HIDE
+            )
+        )
         if rc > 32:
             logger.info("apply_update via ShellExecuteW SW_HIDE rc=%s", rc)
             return
@@ -797,74 +839,80 @@ class UpdatePrepareWorker(QThread):
                 raise RuntimeError(f"Fichier téléchargé invalide (trop petit) : {dest.name}")
         return dest
 
+    def _portable_is_zip(self) -> bool:
+        url = self.info.portable_url.lower()
+        return url.endswith(".zip") or PORTABLE_ZIP_ASSET_NAME.lower() in url
+
+    def _stage_portable_zip(self, staging: Path) -> Path:
+        zip_path = staging / PORTABLE_ZIP_ASSET_NAME
+        self._download_asset(
+            self.info.portable_url,
+            zip_path,
+            label="Téléchargement du package…",
+            sha256=self.info.portable_sha256,
+        )
+        if self.isInterruptionRequested():
+            raise RuntimeError(MSG_DOWNLOAD_CANCELLED)
+        self.status.emit("Extraction du package…")
+        prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
+        return _extract_zip_to_prepared(zip_path, prepared_root)
+
+    def _stage_portable_exe(self, staging: Path) -> Path:
+        exe = self._download_asset(
+            self.info.portable_url,
+            staging / PORTABLE_ASSET_NAME,
+            label=f"Téléchargement de {PORTABLE_ASSET_NAME}…",
+            sha256=self.info.portable_sha256,
+        )
+        prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
+        if prepared_root.exists():
+            shutil.rmtree(prepared_root, ignore_errors=True)
+        prepared_root.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(exe, prepared_root / PORTABLE_ASSET_NAME)
+        return prepared_root
+
     def _stage_assets(self, staging: Path) -> tuple[Path | None, Path | None]:
         """Retourne (prepared_dir, staged_setup). Prefer zip portable pour fast-path."""
         prepared: Path | None = None
-        setup: Path | None = None
-
         if self.info.portable_url:
-            is_zip = self.info.portable_url.lower().endswith(".zip") or (
-                PORTABLE_ZIP_ASSET_NAME.lower() in self.info.portable_url.lower()
-            )
-            if is_zip:
-                zip_path = staging / PORTABLE_ZIP_ASSET_NAME
-                self._download_asset(
-                    self.info.portable_url,
-                    zip_path,
-                    label="Téléchargement du package…",
-                    sha256=self.info.portable_sha256,
-                )
-                if self.isInterruptionRequested():
-                    raise RuntimeError("Téléchargement annulé.")
-                self.status.emit("Extraction du package…")
-                prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
-                prepared = _extract_zip_to_prepared(zip_path, prepared_root)
+            if self._portable_is_zip():
+                prepared = self._stage_portable_zip(staging)
             else:
-                exe = self._download_asset(
-                    self.info.portable_url,
-                    staging / PORTABLE_ASSET_NAME,
-                    label="Téléchargement de SlotKeeper.exe…",
-                    sha256=self.info.portable_sha256,
-                )
-                prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
-                if prepared_root.exists():
-                    shutil.rmtree(prepared_root, ignore_errors=True)
-                prepared_root.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(exe, prepared_root / PORTABLE_ASSET_NAME)
-                prepared = prepared_root
+                prepared = self._stage_portable_exe(staging)
 
+        setup: Path | None = None
         if self.info.installer_url and prepared is None:
-            # Pas de zip : fallback download setup only
             setup = self._download_asset(
                 self.info.installer_url,
                 staging / INSTALLER_ASSET_NAME,
                 label="Téléchargement de l'installateur…",
                 sha256=self.info.installer_sha256,
             )
-        # Si le zip est déjà prêt, on ne télécharge pas le setup (évite 404 / temps perdu)
 
         if prepared is None and setup is None:
             raise RuntimeError("Aucun URL de mise à jour disponible.")
         return prepared, setup
 
+    def _prepare_script(self) -> Path:
+        if not is_valid_version(self.info.latest_version):
+            raise RuntimeError(f"Version distante invalide : {self.info.latest_version}")
+        staging = updates_dir() / f"SlotKeeper-{self.info.latest_version}"
+        staging.mkdir(parents=True, exist_ok=True)
+        prepared, staged_setup = self._stage_assets(staging)
+        if self.isInterruptionRequested():
+            raise RuntimeError(MSG_DOWNLOAD_CANCELLED)
+        self.status.emit("Préparation du redémarrage…")
+        return _write_apply_script(
+            prepared_dir=prepared,
+            staged_setup=staged_setup,
+            target_exe=resolve_update_target(),
+            app_pid=os.getpid(),
+            new_version=self.info.latest_version,
+        )
+
     def run(self) -> None:
         try:
-            if not is_valid_version(self.info.latest_version):
-                raise RuntimeError(f"Version distante invalide : {self.info.latest_version}")
-            staging = updates_dir() / f"SlotKeeper-{self.info.latest_version}"
-            staging.mkdir(parents=True, exist_ok=True)
-            prepared, staged_setup = self._stage_assets(staging)
-            if self.isInterruptionRequested():
-                raise RuntimeError("Téléchargement annulé.")
-            self.status.emit("Préparation du redémarrage…")
-            script = _write_apply_script(
-                prepared_dir=prepared,
-                staged_setup=staged_setup,
-                target_exe=resolve_update_target(),
-                app_pid=os.getpid(),
-                new_version=self.info.latest_version,
-            )
-            self.finished_ok.emit(script)
+            self.finished_ok.emit(self._prepare_script())
         except Exception as exc:  # noqa: BLE001
             self.finished_error.emit(str(exc))
 
@@ -939,7 +987,7 @@ class UpdatePrepareDialog(QDialog):
         self.accept()
 
     def _on_error(self, message: str) -> None:
-        QMessageBox.critical(self, "Mise à jour", message)
+        QMessageBox.critical(self, UPDATE_DIALOG_TITLE, message)
         self.reject()
 
     def reject(self) -> None:
@@ -953,7 +1001,7 @@ def prompt_and_prepare_update(parent: QWidget | None, info: UpdateInfo) -> Path 
     if not updates_allowed():
         QMessageBox.information(
             parent,
-            "Mise à jour",
+            UPDATE_DIALOG_TITLE,
             "Les mises à jour automatiques ne s'appliquent qu'à la version installée (.exe).\n"
             "Pour tester en développement : SLOTKEEPER_ALLOW_UPDATE_IN_DEV=1",
         )

@@ -185,12 +185,24 @@ class GameCard(QFrame):
 
 
 class MainWindow(QMainWindow):
+    _UPDATE_DIALOG_TITLE = "Mise à jour"
+
     def __init__(self, config: ConfigManager, start_minimized: bool = False) -> None:
         super().__init__()
         self.config = config
         self.setWindowTitle(f"SlotKeeper {APP_VERSION}")
         self.resize(900, 640)
+        self._init_state(start_minimized)
+        self._build_ui()
+        self._setup_tray()
+        self.watcher: ProcessWatcher | None = None
+        self._show_initial_window(start_minimized)
+        self._render_lists()
+        if not self._can_connect():
+            self.statusBar().showMessage(tr("main.configure_sftp"))
+        self._schedule_startup_tasks(start_minimized)
 
+    def _init_state(self, start_minimized: bool) -> None:
         self.catalog: dict[str, Any] = {"games": {}}
         self.comparisons: dict[str, dict[str, Any]] = {}
         self.unlinked: dict[str, Any] = {}
@@ -203,17 +215,12 @@ class MainWindow(QMainWindow):
         self._refresh_pending = False
         self._refresh_pending_conflicts = False
         self._pending_update_info: UpdateInfo | None = None
-        self._open_modals: set[str] = set()  # singleton : une seule fenêtre modale à la fois
+        self._open_modals: set[str] = set()
         self._startup_update_check = True
         self._start_minimized = start_minimized
 
-        self._build_ui()
-        self._setup_tray()
-        # Watcher créé plus tard (_setup_watcher différé) — boot tray léger
-        self.watcher: ProcessWatcher | None = None
-
+    def _show_initial_window(self, start_minimized: bool) -> None:
         if start_minimized and QSystemTrayIcon.isSystemTrayAvailable():
-            # Résident : pas de fenêtre, uniquement l'icône (flèche ^ de la barre des tâches)
             self.hide()
             self.tray.show()
             self.tray.showMessage(
@@ -222,16 +229,10 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information,
                 3500,
             )
-        else:
-            self.show()
+            return
+        self.show()
 
-        if not self._can_connect():
-            self.statusBar().showMessage(tr("main.configure_sftp"))
-            self._render_lists()
-        else:
-            self._render_lists()
-
-        # Une seule entrée Run ; purge doublons d'anciennes installs
+    def _sync_autostart_entry(self) -> None:
         try:
             from core.windows_integration import is_start_with_windows_enabled
 
@@ -242,12 +243,11 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Pending update from previous deferred apply
+    def _schedule_startup_tasks(self, start_minimized: bool) -> None:
+        self._sync_autostart_entry()
         QTimer.singleShot(0, self._maybe_apply_pending_update)
-
         watcher_delay = 4000 if start_minimized else 800
         QTimer.singleShot(watcher_delay, self._setup_watcher)
-
         if self._can_connect() and bool(
             self.config.app_settings.get("sync_on_app_startup", True)
         ):
@@ -256,31 +256,23 @@ class MainWindow(QMainWindow):
                 refresh_delay,
                 lambda: self.refresh_from_cloud(auto_conflicts=True, quiet=True),
             )
-
-        just_updated = consume_just_updated()
-        if (
-            not just_updated
-            and bool(self.config.app_settings.get("check_updates_on_startup", True))
-        ):
+        if consume_just_updated():
+            return
+        if bool(self.config.app_settings.get("check_updates_on_startup", True)):
             update_delay = 15000 if start_minimized else 10000
             QTimer.singleShot(update_delay, lambda: self.check_for_updates(manual=False))
 
     # ------------------------------------------------------------------ UI
 
-    def _build_ui(self) -> None:
-        central = QWidget()
-        central.setObjectName("centralHost")
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(18, 16, 18, 12)
-        root.setSpacing(12)
-
+    def _build_header(self, root: QVBoxLayout) -> None:
         header = QHBoxLayout()
         title = QLabel("SlotKeeper")
         title.setObjectName("titleLabel")
+        title.setAccessibleName("SlotKeeper")
         header.addWidget(title)
         version_label = QLabel(f"v{APP_VERSION}")
         version_label.setObjectName("mutedLabel")
+        version_label.setAccessibleName(f"Version {APP_VERSION}")
         header.addWidget(version_label)
         header.addStretch(1)
 
@@ -288,24 +280,39 @@ class MainWindow(QMainWindow):
         header.addWidget(self.profile_label)
         self.user_combo = QComboBox()
         self.user_combo.setMinimumWidth(140)
+        self.user_combo.setAccessibleName(tr("main.profile"))
+        self.profile_label.setBuddy(self.user_combo)
         self._reload_user_combo()
         self.user_combo.currentTextChanged.connect(self._on_user_changed)
         header.addWidget(self.user_combo)
 
         self.refresh_btn = QPushButton()
+        self.refresh_btn.setAccessibleName(tr("main.refresh"))
         self.refresh_btn.clicked.connect(lambda: self.refresh_from_cloud(auto_conflicts=False))
         header.addWidget(self.refresh_btn)
 
         self.add_btn = QPushButton()
         self.add_btn.setObjectName("primaryButton")
+        self.add_btn.setAccessibleName(tr("main.add_game"))
         self.add_btn.clicked.connect(self._add_game)
         header.addWidget(self.add_btn)
 
         self.settings_btn = QPushButton()
+        self.settings_btn.setAccessibleName(tr("main.settings"))
         self.settings_btn.clicked.connect(self._open_settings)
         header.addWidget(self.settings_btn)
-
         root.addLayout(header)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("centralHost")
+        central.setAccessibleName("SlotKeeper")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 16, 18, 12)
+        root.setSpacing(12)
+
+        self._build_header(root)
 
         self.machine_label = QLabel()
         self.machine_label.setObjectName("mutedLabel")
@@ -317,6 +324,7 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setAccessibleName(tr("main.section_linked"))
         self.list_host = QWidget()
         self.list_host.setObjectName("listHost")
         self.list_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -326,7 +334,9 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self.list_host)
         root.addWidget(scroll, 1)
 
-        self.setStatusBar(QStatusBar())
+        status = QStatusBar()
+        status.setAccessibleName(tr("main.ready"))
+        self.setStatusBar(status)
         self.statusBar().showMessage(tr("main.ready"))
 
     def _retranslate_chrome(self) -> None:
@@ -488,7 +498,7 @@ class MainWindow(QMainWindow):
             if self._busy_workers():
                 answer = QMessageBox.question(
                     self,
-                    "Mise à jour",
+                    self._UPDATE_DIALOG_TITLE,
                     "Une synchronisation est en cours. Annuler et mettre à jour maintenant ?\n"
                     "(Sinon la mise à jour sera proposée plus tard.)",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -502,10 +512,9 @@ class MainWindow(QMainWindow):
             if script is None:
                 self.statusBar().showMessage("Mise à jour annulée")
                 return
-            # Demander restart immédiat vs prochain démarrage
             restart = QMessageBox.question(
                 self,
-                "Mise à jour",
+                self._UPDATE_DIALOG_TITLE,
                 "La mise à jour est prête.\n\n"
                 "Redémarrer maintenant pour l'appliquer ?\n"
                 "(Non = application au prochain démarrage)",
@@ -531,7 +540,7 @@ class MainWindow(QMainWindow):
         return False
 
     def _interrupt_workers(self) -> None:
-        for worker in list(self._workers):
+        for worker in tuple(self._workers):
             try:
                 if getattr(worker, "isRunning", lambda: False)():
                     worker.requestInterruption()
@@ -562,7 +571,7 @@ class MainWindow(QMainWindow):
             version = str(pending.get("latest_version") or "")
             answer = QMessageBox.question(
                 self,
-                "Mise à jour",
+                self._UPDATE_DIALOG_TITLE,
                 f"Une mise à jour ({version or 'nouvelle version'}) est prête.\n"
                 "L'appliquer maintenant ?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -580,7 +589,11 @@ class MainWindow(QMainWindow):
         try:
             handoff_and_quit(script)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Mise à jour", f"Impossible de démarrer l'installateur : {exc}")
+            QMessageBox.critical(
+                self,
+                self._UPDATE_DIALOG_TITLE,
+                f"Impossible de démarrer l'installateur : {exc}",
+            )
             return
         self._quit_requested = True
         try:
@@ -672,8 +685,7 @@ class MainWindow(QMainWindow):
         )
         worker.start()
 
-    def _on_refresh_ok(self, payload: dict[str, Any], auto_conflicts: bool) -> None:
-        self.refresh_btn.setEnabled(True)
+    def _apply_refresh_payload(self, payload: dict[str, Any]) -> None:
         self.catalog = payload.get("catalog") or {"games": {}}
         self.comparisons = payload.get("comparisons") or {}
         self.unlinked = payload.get("unlinked") or {}
@@ -681,23 +693,34 @@ class MainWindow(QMainWindow):
         self._render_lists()
         self.statusBar().showMessage("Catalogue synchronisé.")
 
-        if auto_conflicts:
-            self._prompt_conflicts_for_all()
+    def _maybe_flush_pending_refresh(self) -> bool:
+        if not self._refresh_pending:
+            return False
+        pending_conflicts = self._refresh_pending_conflicts
+        self._refresh_pending = False
+        self._refresh_pending_conflicts = False
+        QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
+        return True
 
-        if self._refresh_pending:
-            pending_conflicts = self._refresh_pending_conflicts
-            self._refresh_pending = False
-            self._refresh_pending_conflicts = False
-            QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
-        elif (
+    def _maybe_flush_pending_update(self) -> None:
+        if not (
             self._pending_update_info
             and self.isVisible()
             and not self._syncing_games
             and not self._modal_busy()
         ):
-            info = self._pending_update_info
-            self._pending_update_info = None
-            QTimer.singleShot(500, lambda: self._start_update_flow(info))
+            return
+        info = self._pending_update_info
+        self._pending_update_info = None
+        QTimer.singleShot(500, lambda: self._start_update_flow(info))
+
+    def _on_refresh_ok(self, payload: dict[str, Any], auto_conflicts: bool) -> None:
+        self.refresh_btn.setEnabled(True)
+        self._apply_refresh_payload(payload)
+        if auto_conflicts:
+            self._prompt_conflicts_for_all()
+        if not self._maybe_flush_pending_refresh():
+            self._maybe_flush_pending_update()
 
     def _on_refresh_error(self, message: str, quiet: bool = False) -> None:
         self.refresh_btn.setEnabled(True)
@@ -743,54 +766,65 @@ class MainWindow(QMainWindow):
         label.setObjectName("sectionLabel")
         self.list_layout.addWidget(label)
 
-    def _render_lists(self) -> None:
-        self._clear_list()
-        installed = self.config.get_installed_games()
-        catalog_games = self.catalog.get("games", {})
+    def _game_status_key(self, game_id: str) -> str:
+        if game_id in self.running_games:
+            return "running"
+        if game_id in self._syncing_games:
+            return "syncing"
+        return self.comparisons.get(game_id, {}).get("result", "missing_both")
 
+    def _render_linked_games(self, installed: dict[str, Any], catalog_games: dict) -> None:
         self._add_section(tr("main.section_linked"))
         if not installed:
             empty = QLabel(tr("main.empty_linked"))
             empty.setObjectName("mutedLabel")
             self.list_layout.addWidget(empty)
-        else:
-            for game_id, info in installed.items():
-                name = catalog_games.get(game_id, {}).get("name") or game_id
-                comparison = self.comparisons.get(game_id, {})
-                if game_id in self.running_games:
-                    status_key = "running"
-                elif game_id in self._syncing_games:
-                    status_key = "syncing"
-                else:
-                    status_key = comparison.get("result", "missing_both")
+            return
+        for game_id, info in installed.items():
+            name = catalog_games.get(game_id, {}).get("name") or game_id
+            actions = [
+                (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
+                (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
+            ]
+            card = GameCard(
+                game_id,
+                name,
+                info.get("local_save_path", ""),
+                self._game_status_key(game_id),
+                actions,
+            )
+            self.list_layout.addWidget(card)
 
-                subtitle = info.get("local_save_path", "")
-                actions = [
-                    (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
-                    (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
-                ]
-                card = GameCard(game_id, name, subtitle, status_key, actions)
-                self.list_layout.addWidget(card)
-
+    def _render_cloud_games(self) -> None:
         self._add_section(tr("main.section_cloud"))
         if not self.unlinked:
             empty = QLabel(tr("main.empty_cloud"))
             empty.setObjectName("mutedLabel")
             self.list_layout.addWidget(empty)
-        else:
-            for game_id, info in self.unlinked.items():
-                name = info.get("name", game_id)
-                subtitle = info.get("save_template_path", "")
-                actions = [
-                    (
-                        tr("main.configure_pc"),
-                        "primaryButton",
-                        lambda gid=game_id, ginfo=info: self._link_cloud_game(gid, ginfo),
-                    )
-                ]
-                card = GameCard(game_id, name, subtitle, "unlinked", actions)
-                self.list_layout.addWidget(card)
+            return
+        for game_id, info in self.unlinked.items():
+            actions = [
+                (
+                    tr("main.configure_pc"),
+                    "primaryButton",
+                    lambda gid=game_id, ginfo=info: self._link_cloud_game(gid, ginfo),
+                )
+            ]
+            card = GameCard(
+                game_id,
+                info.get("name", game_id),
+                info.get("save_template_path", ""),
+                "unlinked",
+                actions,
+            )
+            self.list_layout.addWidget(card)
 
+    def _render_lists(self) -> None:
+        self._clear_list()
+        installed = self.config.get_installed_games()
+        catalog_games = self.catalog.get("games", {})
+        self._render_linked_games(installed, catalog_games)
+        self._render_cloud_games()
         self.list_layout.addStretch(1)
 
     # ------------------------------------------------------------------ Actions
@@ -959,11 +993,12 @@ class MainWindow(QMainWindow):
         self._syncing_games.add(game_id)
         self._render_lists()
         is_single = self.catalog.get("games", {}).get(game_id, {}).get("is_single_file")
+        single_flag: bool | None = is_single if isinstance(is_single, bool) else None
         worker = SyncActionWorker(
             self.config,
             game_id,
             decision,
-            is_single_file=is_single if isinstance(is_single, bool) else None,
+            is_single_file=single_flag,
         )
         self._keep_worker(worker)
         self.statusBar().showMessage(f"Synchronisation de {game_id}…")

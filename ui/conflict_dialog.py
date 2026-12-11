@@ -17,6 +17,20 @@ from PySide6.QtWidgets import (
 from core.sync_engine import SyncDecision, format_mtime, format_size
 
 
+def _side_summary(comparison: dict[str, Any], side: str) -> dict[str, Any]:
+    data = comparison.get(side, {})
+    mtime_key = f"{side}_mtime_label"
+    size_key = f"{side}_size_label"
+    return {
+        "exists": bool(data.get("exists")),
+        "mtime": comparison.get(mtime_key)
+        or format_mtime(float(data.get("latest_mtime") or 0)),
+        "size": comparison.get(size_key)
+        or format_size(int(data.get("total_size") or 0)),
+        "files": int(data.get("file_count") or 0),
+    }
+
+
 class ConflictDialog(QDialog):
     """Exige un choix explicite avant tout écrasement."""
 
@@ -31,14 +45,19 @@ class ConflictDialog(QDialog):
         self.setMinimumWidth(560)
         self.decision = SyncDecision.IGNORE
 
-        local = comparison.get("local", {})
-        cloud = comparison.get("cloud", {})
+        local = _side_summary(comparison, "local")
+        cloud = _side_summary(comparison, "cloud")
 
         root = QVBoxLayout(self)
         root.setSpacing(14)
+        self._add_header(root, game_name)
+        self._add_panels(root, local, cloud)
+        self._add_actions(root, local["exists"], cloud["exists"])
 
+    def _add_header(self, root: QVBoxLayout, game_name: str) -> None:
         title = QLabel(f"Différence détectée pour « {game_name} »")
         title.setObjectName("titleLabel")
+        title.setAccessibleName(title.text())
         root.addWidget(title)
 
         hint = QLabel(
@@ -47,53 +66,46 @@ class ConflictDialog(QDialog):
         )
         hint.setObjectName("mutedLabel")
         hint.setWordWrap(True)
+        hint.setAccessibleName(hint.text())
         root.addWidget(hint)
 
+    def _add_panels(
+        self,
+        root: QVBoxLayout,
+        local: dict[str, Any],
+        cloud: dict[str, Any],
+    ) -> None:
         panels = QHBoxLayout()
         panels.setSpacing(12)
-        panels.addWidget(
-            self._build_panel(
-                "Local",
-                exists=bool(local.get("exists")),
-                mtime=comparison.get("local_mtime_label")
-                or format_mtime(float(local.get("latest_mtime") or 0)),
-                size=comparison.get("local_size_label")
-                or format_size(int(local.get("total_size") or 0)),
-                files=int(local.get("file_count") or 0),
-            )
-        )
-        panels.addWidget(
-            self._build_panel(
-                "Cloud",
-                exists=bool(cloud.get("exists")),
-                mtime=comparison.get("cloud_mtime_label")
-                or format_mtime(float(cloud.get("latest_mtime") or 0)),
-                size=comparison.get("cloud_size_label")
-                or format_size(int(cloud.get("total_size") or 0)),
-                files=int(cloud.get("file_count") or 0),
-            )
-        )
+        panels.addWidget(self._build_panel("Local", **local))
+        panels.addWidget(self._build_panel("Cloud", **cloud))
         root.addLayout(panels)
 
+    def _add_actions(
+        self,
+        root: QVBoxLayout,
+        local_exists: bool,
+        cloud_exists: bool,
+    ) -> None:
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
 
-        local_exists = bool(local.get("exists"))
-        cloud_exists = bool(cloud.get("exists"))
-
         keep_local = QPushButton("Garder Local\n(Écraser le Cloud)")
         keep_local.setObjectName("successButton")
+        keep_local.setAccessibleName("Garder Local")
         keep_local.setEnabled(local_exists)
         keep_local.clicked.connect(self._choose_local)
         buttons.addWidget(keep_local)
 
         take_cloud = QPushButton("Prendre Cloud\n(Écraser le Local)")
         take_cloud.setObjectName("primaryButton")
+        take_cloud.setAccessibleName("Prendre Cloud")
         take_cloud.setEnabled(cloud_exists)
         take_cloud.clicked.connect(self._choose_cloud)
         buttons.addWidget(take_cloud)
 
         ignore = QPushButton("Ignorer\npour l'instant")
+        ignore.setAccessibleName("Ignorer")
         ignore.clicked.connect(self._choose_ignore)
         buttons.addWidget(ignore)
 
@@ -118,17 +130,21 @@ class ConflictDialog(QDialog):
         head = QLabel(title)
         head.setAlignment(Qt.AlignmentFlag.AlignCenter)
         head.setStyleSheet("font-size: 15px; font-weight: 600;")
+        head.setAccessibleName(title)
         layout.addWidget(head)
 
         if not exists:
             empty = QLabel("Aucune sauvegarde")
             empty.setObjectName("mutedLabel")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setAccessibleName("Aucune sauvegarde")
             layout.addWidget(empty)
-        else:
-            layout.addWidget(QLabel(f"Date : {mtime}"))
-            layout.addWidget(QLabel(f"Taille : {size}"))
-            layout.addWidget(QLabel(f"Fichiers : {files}"))
+            return frame
+
+        for text in (f"Date : {mtime}", f"Taille : {size}", f"Fichiers : {files}"):
+            label = QLabel(text)
+            label.setAccessibleName(text)
+            layout.addWidget(label)
         return frame
 
     def _choose_local(self) -> None:

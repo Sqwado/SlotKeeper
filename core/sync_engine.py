@@ -125,23 +125,25 @@ class SyncEngine:
         else:
             cloud_meta = PathMetadata(path=self.sftp.game_data_path(username, game_id))
 
-        if not local_meta.exists and not cloud_meta.exists:
-            result = CompareResult.MISSING_BOTH
-        elif local_meta.exists and not cloud_meta.exists:
-            result = CompareResult.LOCAL_ONLY
-        elif cloud_meta.exists and not local_meta.exists:
-            result = CompareResult.CLOUD_ONLY
-        elif self._metadata_equal(local_meta, cloud_meta):
-            result = CompareResult.EQUAL
-        else:
-            result = CompareResult.DIFFERENT
-
         return SyncComparison(
             game_id=game_id,
             local=local_meta,
             cloud=cloud_meta,
-            result=result,
+            result=self._compare_result(local_meta, cloud_meta),
         )
+
+    def _compare_result(
+        self, local_meta: PathMetadata, cloud_meta: PathMetadata
+    ) -> CompareResult:
+        if not local_meta.exists and not cloud_meta.exists:
+            return CompareResult.MISSING_BOTH
+        if local_meta.exists and not cloud_meta.exists:
+            return CompareResult.LOCAL_ONLY
+        if cloud_meta.exists and not local_meta.exists:
+            return CompareResult.CLOUD_ONLY
+        if self._metadata_equal(local_meta, cloud_meta):
+            return CompareResult.EQUAL
+        return CompareResult.DIFFERENT
 
     def _cloud_metadata_for_compare(
         self,
@@ -326,31 +328,39 @@ class SyncEngine:
         meta.content_sig = content_signature(entries)
         return meta
 
-    def resolve_remote_save_path(self, username: str, game_id: str) -> str | None:
-        """Chemin distant utilisable : data/, racine du jeu, ou dernière archive."""
-        game_dir = self.sftp.game_dir_path(username, game_id)
-        remote_data = f"{game_dir.rstrip('/')}/data"
-
-        if self.sftp.exists(remote_data) and self._remote_has_files(remote_data):
+    def _usable_remote_data(self, remote_data: str) -> str | None:
+        if not self.sftp.exists(remote_data):
+            return None
+        if self._remote_has_files(remote_data) or self.sftp.listdir(remote_data):
             return remote_data
+        return None
 
-        if self.sftp.exists(remote_data) and self.sftp.listdir(remote_data):
-            return remote_data
+    def _usable_game_root(self, game_dir: str) -> str | None:
+        if not self.sftp.exists(game_dir):
+            return None
+        root_meta = self._metadata_excluding_names(game_dir, set(_ROOT_EXCLUDED))
+        if root_meta.exists and root_meta.file_count > 0:
+            return game_dir
+        return None
 
-        if self.sftp.exists(game_dir):
-            root_meta = self._metadata_excluding_names(game_dir, set(_ROOT_EXCLUDED))
-            if root_meta.exists and root_meta.file_count > 0:
-                return game_dir
-
+    def _latest_archive_path(self, game_dir: str) -> str | None:
         archive_root = f"{game_dir.rstrip('/')}/archive"
         if not self.sftp.exists(archive_root):
             return None
-        entries = sorted(self.sftp.listdir(archive_root), reverse=True)
-        for name in entries:
+        for name in sorted(self.sftp.listdir(archive_root), reverse=True):
             candidate = f"{archive_root.rstrip('/')}/{name}"
             if self._remote_has_files(candidate) or bool(self.sftp.listdir(candidate)):
                 return candidate
         return None
+
+    def resolve_remote_save_path(self, username: str, game_id: str) -> str | None:
+        """Chemin distant utilisable : data/, racine du jeu, ou dernière archive."""
+        game_dir = self.sftp.game_dir_path(username, game_id)
+        return (
+            self._usable_remote_data(f"{game_dir.rstrip('/')}/data")
+            or self._usable_game_root(game_dir)
+            or self._latest_archive_path(game_dir)
+        )
 
     def cloud_save_exists(self, username: str, game_id: str) -> bool:
         return self.resolve_remote_save_path(username, game_id) is not None
@@ -455,24 +465,54 @@ class SyncEngine:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         staging = local.parent / f".slotkeeper_dl_{local.name}_{stamp}"
         self._clear_path(staging)
-
         try:
-            remote_data, cloud_meta, from_game_root = self._resolve_download_source(
-                remote_data, username, game_id
-            )
-            self._download_to_staging(
-                remote_data,
-                staging,
-                cloud_meta=cloud_meta,
-                from_game_root=from_game_root,
+            self._promote_temp_to_live(
+                remote_data=remote_data,
+                username=username,
+                game_id=game_id,
+                local=local,
+                staging=staging,
                 prefer_as_file=prefer_as_file,
                 progress=progress,
             )
-            self._clear_path(local)
-            staging.replace(local)
-        except (OSError, RuntimeError, FileNotFoundError):
+        except (OSError, RuntimeError):
             self._clear_path(staging)
             raise
+
+    def _promote_temp_to_live(
+        self,
+        *,
+        remote_data: str,
+        username: str,
+        game_id: str,
+        local: Path,
+        staging: Path,
+        prefer_as_file: bool,
+        progress: ProgressCallback | None,
+    ) -> None:
+        remote_data, cloud_meta, from_game_root = self._resolve_download_source(
+            remote_data, username, game_id
+        )
+        self._download_to_staging(
+            remote_data,
+            staging,
+            cloud_meta=cloud_meta,
+            from_game_root=from_game_root,
+            prefer_as_file=prefer_as_file,
+            progress=progress,
+        )
+        self._clear_path(local)
+        staging.replace(local)
+
+    def _game_root_download_plan(self, remote_game_dir: str) -> tuple[str | None, list[str]]:
+        """Retourne (chemin data rempli | None, noms enfants à télécharger)."""
+        names = [n for n in self.sftp.listdir(remote_game_dir) if n.lower() != "archive"]
+        if not any(n.lower() == "data" for n in names):
+            return None, names
+        data_path = f"{remote_game_dir.rstrip('/')}/data"
+        if self._remote_has_files(data_path):
+            return data_path, []
+        return None, [n for n in names if n.lower() != "data"]
 
     def _download_game_root(
         self,
@@ -483,23 +523,14 @@ class SyncEngine:
         """Télécharge la racine d'un jeu en ignorant archive/ (et data/ vide)."""
         local = Path(local_path)
         local.mkdir(parents=True, exist_ok=True)
-        names = [
-            n
-            for n in self.sftp.listdir(remote_game_dir)
-            if n.lower() != "archive"
-        ]
-        if any(n.lower() == "data" for n in names):
-            data_path = f"{remote_game_dir.rstrip('/')}/data"
-            if self._remote_has_files(data_path):
-                self.sftp.download_path(data_path, str(local), progress=progress)
-                return
-            names = [n for n in names if n.lower() != "data"]
-
+        data_path, names = self._game_root_download_plan(remote_game_dir)
+        if data_path:
+            self.sftp.download_path(data_path, str(local), progress=progress)
+            return
         total = len(names)
         for index, name in enumerate(names, start=1):
             remote_child = f"{remote_game_dir.rstrip('/')}/{name}"
-            local_child = str(local / name)
-            self.sftp.download_path(remote_child, local_child, progress=None)
+            self.sftp.download_path(remote_child, str(local / name), progress=None)
             if progress:
                 progress(name, index, total)
 
@@ -547,42 +578,36 @@ class SyncEngine:
             self.sftp.remove_path(f"{archive_root.rstrip('/')}/{old}")
 
     @staticmethod
+    def _prune_local_backups(local: Path, *, files: bool, keep: int) -> None:
+        matcher = (
+            (lambda p: p.is_file()) if files else (lambda p: p.is_dir())
+        )
+        siblings = sorted(
+            (p for p in local.parent.glob(f"{local.name}_backup_local_*") if matcher(p)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in siblings[keep:]:
+            try:
+                if files:
+                    old.unlink()
+                else:
+                    shutil.rmtree(old)
+            except OSError:
+                pass
+
+    @staticmethod
     def _backup_local(local: Path, keep: int = 3) -> None:
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+        backup = local.parent / f"{local.name}_backup_local_{stamp}"
         if local.is_file():
-            backup = local.with_name(f"{local.name}_backup_local_{stamp}")
             shutil.copy2(local, backup)
-            pattern = f"{local.name}_backup_local_"
-            siblings = sorted(
-                (p for p in local.parent.glob(f"{local.name}_backup_local_*") if p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in siblings[keep:]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-            _ = pattern
-        else:
-            backup = local.parent / f"{local.name}_backup_local_{stamp}"
-            if backup.exists():
-                shutil.rmtree(backup)
-            shutil.copytree(local, backup)
-            siblings = sorted(
-                (
-                    p
-                    for p in local.parent.glob(f"{local.name}_backup_local_*")
-                    if p.is_dir()
-                ),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in siblings[keep:]:
-                try:
-                    shutil.rmtree(old)
-                except OSError:
-                    pass
+            SyncEngine._prune_local_backups(local, files=True, keep=keep)
+            return
+        if backup.exists():
+            shutil.rmtree(backup)
+        shutil.copytree(local, backup)
+        SyncEngine._prune_local_backups(local, files=False, keep=keep)
 
     @staticmethod
     def comparison_to_dict(comparison: SyncComparison) -> dict[str, Any]:

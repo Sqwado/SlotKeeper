@@ -2,6 +2,25 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.14 — 2026-12-11
+
+### Summary
+
+> - Qualité SonarCloud : complexité, duplications, path traversal du serveur de test local, littéraux et accessibilité UI.
+
+### Fixed
+
+#### Quality / Security
+- Refactor complexité cognitive (`updater`, `sftp`, `sync`, `windows_integration`, `catalog`, UI)
+- Constantes pour littéraux répétés ; `startswith` en tuple ; exceptions redondantes retirées
+- Serveur de test local : validation anti path-traversal, loopback uniquement
+- `prepare_release` : remplacement sans regex à backtracking
+- Labels UI associés (`setBuddy`) et noms accessibles
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.13, ou installez `SlotKeeper_setup.exe` 1.0.14
+
 ## 1.0.13 — 2026-12-11
 
 ### Summary

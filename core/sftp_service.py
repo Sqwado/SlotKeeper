@@ -99,22 +99,17 @@ class SftpService:
             return self._info.remote_root.rstrip("/")
         return ""
 
-    def connect(self, info: SftpConnectionInfo) -> None:
-        self.disconnect()
-        key_path = expand_env_path(info.private_key_path)
-        if not key_path or not Path(key_path).exists():
-            raise FileNotFoundError(f"Clé privée introuvable : {key_path}")
-
-        passphrase = info.passphrase or None
-        pkey = self._load_private_key(key_path, passphrase)
-
-        client = paramiko.SSHClient()
+    def _configure_host_keys(self, client: paramiko.SSHClient) -> None:
         # known_hosts système + fichier app (pas d'AutoAddPolicy — sécurité SSH)
         client.load_system_host_keys()
         known_hosts = _known_hosts_path()
         if known_hosts.is_file():
             client.load_host_keys(str(known_hosts))
         client.set_missing_host_key_policy(_PersistingHostKeyPolicy(known_hosts))
+
+    def _open_transport(self, info: SftpConnectionInfo, pkey: paramiko.PKey) -> None:
+        client = paramiko.SSHClient()
+        self._configure_host_keys(client)
         try:
             client.connect(
                 hostname=info.host,
@@ -135,13 +130,23 @@ class SftpService:
             self._client = None
             self._sftp = None
             raise
-        # Normalise remote_root (relatif / ~) vers un chemin absolu SFTP
+
+    def _normalize_remote_root(self, info: SftpConnectionInfo) -> None:
         try:
             root = (info.remote_root or "/").strip() or "/"
-            if root not in ("/", ""):
-                info.remote_root = self._sftp.normalize(root)  # type: ignore[union-attr]
+            if root not in ("/", "") and self._sftp is not None:
+                info.remote_root = self._sftp.normalize(root)
         except Exception:  # noqa: BLE001
             pass
+
+    def connect(self, info: SftpConnectionInfo) -> None:
+        self.disconnect()
+        key_path = expand_env_path(info.private_key_path)
+        if not key_path or not Path(key_path).exists():
+            raise FileNotFoundError(f"Clé privée introuvable : {key_path}")
+        pkey = self._load_private_key(key_path, info.passphrase or None)
+        self._open_transport(info, pkey)
+        self._normalize_remote_root(info)
         self._info = info
 
     def disconnect(self) -> None:
@@ -219,28 +224,27 @@ class SftpService:
                 return False
             raise
 
-    def ensure_remote_dir(self, remote_path: str) -> None:
+    def _mkdir_chain(self, parts: list[str], *, absolute: bool) -> None:
         sftp = self._require()
-        # Ne force pas un préfixe « / » : respecte remote_root relatif / normalisé
-        normalized = remote_path.replace("\\", "/")
-        if normalized.startswith("/"):
-            parts = [p for p in normalized.strip("/").split("/") if p]
-            current = ""
-            for part in parts:
-                current = f"{current}/{part}"
-                try:
-                    sftp.stat(current)
-                except FileNotFoundError:
-                    sftp.mkdir(current)
-            return
-        parts = [p for p in normalized.split("/") if p]
         current = ""
         for part in parts:
-            current = f"{current}/{part}" if current else part
+            if absolute:
+                current = f"{current}/{part}"
+            else:
+                current = f"{current}/{part}" if current else part
             try:
                 sftp.stat(current)
             except FileNotFoundError:
                 sftp.mkdir(current)
+
+    def ensure_remote_dir(self, remote_path: str) -> None:
+        # Ne force pas un préfixe « / » : respecte remote_root relatif / normalisé
+        normalized = remote_path.replace("\\", "/")
+        absolute = normalized.startswith("/")
+        parts = [p for p in normalized.strip("/").split("/") if p]
+        if not parts:
+            return
+        self._mkdir_chain(parts, absolute=absolute)
 
     def read_text(self, remote_path: str) -> str:
         sftp = self._require()
@@ -309,24 +313,40 @@ class SftpService:
         if not stat.S_ISDIR(attrs.st_mode):
             name = remote_path.rsplit("/", 1)[-1]
             return [(name, int(attrs.st_size or 0))], float(attrs.st_mtime or 0)
+        return self._walk_remote_dir(sftp, remote_path)
 
+    @staticmethod
+    def _walk_dir_entry(
+        sftp: paramiko.SFTPClient,
+        path: str,
+        prefix: str,
+        stack: list[tuple[str, str]],
+        entries: list[tuple[str, int]],
+    ) -> float:
+        latest = 0.0
+        for entry in sftp.listdir_attr(path):
+            child = f"{path.rstrip('/')}/{entry.filename}"
+            rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
+            if stat.S_ISDIR(entry.st_mode):
+                stack.append((child, rel))
+                continue
+            entries.append((rel, int(entry.st_size or 0)))
+            mtime = float(entry.st_mtime or 0)
+            if mtime > latest:
+                latest = mtime
+        return latest
+
+    def _walk_remote_dir(
+        self, sftp: paramiko.SFTPClient, remote_path: str
+    ) -> tuple[list[tuple[str, int]], float]:
         entries: list[tuple[str, int]] = []
         latest = 0.0
-
-        def walk(path: str, prefix: str) -> None:
-            nonlocal latest
-            for entry in sftp.listdir_attr(path):
-                child = f"{path.rstrip('/')}/{entry.filename}"
-                rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
-                if stat.S_ISDIR(entry.st_mode):
-                    walk(child, rel)
-                else:
-                    entries.append((rel, int(entry.st_size or 0)))
-                    mtime = float(entry.st_mtime or 0)
-                    if mtime > latest:
-                        latest = mtime
-
-        walk(remote_path, "")
+        stack: list[tuple[str, str]] = [(remote_path, "")]
+        while stack:
+            path, prefix = stack.pop()
+            latest = max(
+                latest, self._walk_dir_entry(sftp, path, prefix, stack, entries)
+            )
         return entries, latest
 
     def collect_metadata(self, remote_path: str) -> PathMetadata:
@@ -370,15 +390,21 @@ class SftpService:
             self._upload_file(str(local), remote_path, progress)
             return
 
-        # Dossier : miroir dans remote_path/
+        self._upload_directory_contents(local, remote_path, progress)
+
+    def _upload_directory_contents(
+        self,
+        local: Path,
+        remote_path: str,
+        progress: ProgressCallback | None,
+    ) -> None:
         self.ensure_remote_dir(remote_path)
         files = [p for p in local.rglob("*") if p.is_file()]
         total = len(files)
         for index, file_path in enumerate(files, start=1):
             rel = file_path.relative_to(local).as_posix()
             dest = f"{remote_path.rstrip('/')}/{rel}"
-            dest_parent = dest.rsplit("/", 1)[0]
-            self.ensure_remote_dir(dest_parent)
+            self.ensure_remote_dir(dest.rsplit("/", 1)[0])
             self._upload_file(str(file_path), dest, None)
             if progress:
                 progress(rel, index, total)
@@ -422,19 +448,7 @@ class SftpService:
             return
 
         local.mkdir(parents=True, exist_ok=True)
-        files: list[tuple[str, Path, float | None]] = []
-
-        def collect(rpath: str, lpath: Path) -> None:
-            for entry in sftp.listdir_attr(rpath):
-                child_r = f"{rpath.rstrip('/')}/{entry.filename}"
-                child_l = lpath / entry.filename
-                if stat.S_ISDIR(entry.st_mode):
-                    child_l.mkdir(parents=True, exist_ok=True)
-                    collect(child_r, child_l)
-                else:
-                    files.append((child_r, child_l, float(entry.st_mtime) if entry.st_mtime else None))
-
-        collect(remote_path, local)
+        files = self._collect_remote_files(sftp, remote_path, local)
         total = len(files)
         for index, (rfile, lfile, mtime) in enumerate(files, start=1):
             lfile.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +456,27 @@ class SftpService:
             self._apply_remote_mtime(lfile, mtime)
             if progress:
                 progress(lfile.name, index, total)
+
+    @staticmethod
+    def _collect_remote_files(
+        sftp: paramiko.SFTPClient,
+        remote_path: str,
+        local: Path,
+    ) -> list[tuple[str, Path, float | None]]:
+        files: list[tuple[str, Path, float | None]] = []
+        stack: list[tuple[str, Path]] = [(remote_path, local)]
+        while stack:
+            rpath, lpath = stack.pop()
+            for entry in sftp.listdir_attr(rpath):
+                child_r = f"{rpath.rstrip('/')}/{entry.filename}"
+                child_l = lpath / entry.filename
+                if stat.S_ISDIR(entry.st_mode):
+                    child_l.mkdir(parents=True, exist_ok=True)
+                    stack.append((child_r, child_l))
+                    continue
+                mtime = float(entry.st_mtime) if entry.st_mtime else None
+                files.append((child_r, child_l, mtime))
+        return files
 
     @staticmethod
     def _apply_remote_mtime(local: Path, mtime: float | None) -> None:
