@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.5 — 2026-12-11
+
+### Summary
+
+> - Correctif sync : plus de faux « Différences détectées » juste après avoir pris la version Cloud.
+
+### Fixed
+
+#### Sync & Cloud
+- Comparaison Local/Cloud sur nombre de fichiers + taille (le mtime ne déclenche plus un conflit)
+- Download : conservation des dates de modification distantes sur les fichiers locaux
+
+### Install
+
+1. Acceptez la MAJ in-app, ou installez `SlotKeeper_setup.exe` depuis cette Release  
+   (si vous êtes encore ≤ 1.0.3, installez **une fois à la main** — voir notes 1.0.4)
+
 ## 1.0.4 — 2026-12-11
 
 ### Summary

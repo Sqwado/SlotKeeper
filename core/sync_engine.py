@@ -139,12 +139,14 @@ class SyncEngine:
 
     @staticmethod
     def _metadata_equal(a: PathMetadata, b: PathMetadata) -> bool:
+        """Égalité sur empreinte contenu (nb fichiers + taille).
+
+        Le mtime n'est plus bloquant : après un download Cloud les dates locales
+        divergaient souvent du SFTP (même save) → faux « Différences détectées ».
+        """
         if a.file_count != b.file_count:
             return False
         if a.total_size != b.total_size:
-            return False
-        # Tolérance 2s pour les différences de timestamps FS / SFTP
-        if abs(a.latest_mtime - b.latest_mtime) > 2.0:
             return False
         return True
 

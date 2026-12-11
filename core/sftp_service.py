@@ -333,10 +333,11 @@ class SftpService:
         if not stat.S_ISDIR(attrs.st_mode):
             local.parent.mkdir(parents=True, exist_ok=True)
             sftp.get(remote_path, str(local))
+            self._apply_remote_mtime(local, attrs.st_mtime)
             return
 
         local.mkdir(parents=True, exist_ok=True)
-        files: list[tuple[str, Path]] = []
+        files: list[tuple[str, Path, float | None]] = []
 
         def collect(rpath: str, lpath: Path) -> None:
             for entry in sftp.listdir_attr(rpath):
@@ -346,15 +347,26 @@ class SftpService:
                     child_l.mkdir(parents=True, exist_ok=True)
                     collect(child_r, child_l)
                 else:
-                    files.append((child_r, child_l))
+                    files.append((child_r, child_l, float(entry.st_mtime) if entry.st_mtime else None))
 
         collect(remote_path, local)
         total = len(files)
-        for index, (rfile, lfile) in enumerate(files, start=1):
+        for index, (rfile, lfile, mtime) in enumerate(files, start=1):
             lfile.parent.mkdir(parents=True, exist_ok=True)
             sftp.get(rfile, str(lfile))
+            self._apply_remote_mtime(lfile, mtime)
             if progress:
                 progress(lfile.name, index, total)
+
+    @staticmethod
+    def _apply_remote_mtime(local: Path, mtime: float | None) -> None:
+        """Recopie le mtime distant pour que compare() ne voie pas un faux écart après download."""
+        if not mtime:
+            return
+        try:
+            os.utime(local, (mtime, mtime))
+        except OSError:
+            pass
 
     def user_root(self, username: str) -> str:
         return f"{self.remote_root}/users/{username}"
