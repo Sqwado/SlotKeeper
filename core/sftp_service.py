@@ -1,0 +1,340 @@
+"""Connexion SFTP Paramiko : upload/download récursif et métadonnées."""
+
+from __future__ import annotations
+
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import paramiko
+
+from core.config_manager import expand_env_path
+
+
+ProgressCallback = Callable[[str, int, int], None]
+
+
+@dataclass
+class PathMetadata:
+    exists: bool = False
+    file_count: int = 0
+    total_size: int = 0
+    latest_mtime: float = 0.0
+    is_file: bool = False
+    path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exists": self.exists,
+            "file_count": self.file_count,
+            "total_size": self.total_size,
+            "latest_mtime": self.latest_mtime,
+            "is_file": self.is_file,
+            "path": self.path,
+        }
+
+
+@dataclass
+class SftpConnectionInfo:
+    host: str
+    port: int
+    username: str
+    private_key_path: str
+    passphrase: str = ""
+    remote_root: str = "/saves"
+
+
+class SftpService:
+    """Wrapper Paramiko pour opérations SFTP avec clés SSH."""
+
+    def __init__(self) -> None:
+        self._client: paramiko.SSHClient | None = None
+        self._sftp: paramiko.SFTPClient | None = None
+        self._info: SftpConnectionInfo | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._sftp is not None
+
+    @property
+    def remote_root(self) -> str:
+        if self._info:
+            return self._info.remote_root.rstrip("/")
+        return ""
+
+    def connect(self, info: SftpConnectionInfo) -> None:
+        self.disconnect()
+        key_path = expand_env_path(info.private_key_path)
+        if not key_path or not Path(key_path).exists():
+            raise FileNotFoundError(f"Clé privée introuvable : {key_path}")
+
+        passphrase = info.passphrase or None
+        pkey = self._load_private_key(key_path, passphrase)
+
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(
+            hostname=info.host,
+            port=int(info.port),
+            username=info.username,
+            pkey=pkey,
+            look_for_keys=False,
+            allow_agent=False,
+            timeout=20,
+        )
+        self._client = client
+        self._sftp = client.open_sftp()
+        self._info = info
+
+    def disconnect(self) -> None:
+        if self._sftp is not None:
+            try:
+                self._sftp.close()
+            except Exception:
+                pass
+            self._sftp = None
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+    def test_connection(self, info: SftpConnectionInfo) -> str:
+        """Teste la connexion et retourne un message de succès."""
+        self.connect(info)
+        try:
+            root = info.remote_root.rstrip("/")
+            self.ensure_remote_dir(root)
+            listing = self._sftp.listdir(root)  # type: ignore[union-attr]
+            return f"Connexion OK — {len(listing)} entrée(s) dans {root}"
+        finally:
+            self.disconnect()
+
+    @staticmethod
+    def _load_private_key(path: str, passphrase: str | None) -> paramiko.PKey:
+        loaders = (
+            paramiko.Ed25519Key,
+            paramiko.RSAKey,
+            paramiko.ECDSAKey,
+        )
+        last_error: Exception | None = None
+        for loader in loaders:
+            try:
+                return loader.from_private_key_file(path, password=passphrase)
+            except paramiko.PasswordRequiredException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                continue
+        raise ValueError(f"Impossible de charger la clé privée : {last_error}")
+
+    def _require(self) -> paramiko.SFTPClient:
+        if self._sftp is None:
+            raise RuntimeError("Non connecté au serveur SFTP.")
+        return self._sftp
+
+    def exists(self, remote_path: str) -> bool:
+        sftp = self._require()
+        try:
+            sftp.stat(remote_path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+
+    def ensure_remote_dir(self, remote_path: str) -> None:
+        sftp = self._require()
+        parts = remote_path.strip("/").split("/")
+        current = ""
+        for part in parts:
+            current = f"{current}/{part}"
+            try:
+                sftp.stat(current)
+            except FileNotFoundError:
+                sftp.mkdir(current)
+
+    def read_text(self, remote_path: str) -> str:
+        sftp = self._require()
+        with sftp.open(remote_path, "r") as handle:
+            data = handle.read()
+            if isinstance(data, bytes):
+                return data.decode("utf-8")
+            return str(data)
+
+    def write_text(self, remote_path: str, content: str) -> None:
+        sftp = self._require()
+        parent = str(Path(remote_path).as_posix().rsplit("/", 1)[0])
+        if parent and parent != remote_path:
+            self.ensure_remote_dir(parent)
+        with sftp.open(remote_path, "w") as handle:
+            handle.write(content.encode("utf-8"))
+
+    def listdir(self, remote_path: str) -> list[str]:
+        sftp = self._require()
+        if not self.exists(remote_path):
+            return []
+        return sftp.listdir(remote_path)
+
+    def remove_path(self, remote_path: str) -> None:
+        sftp = self._require()
+        if not self.exists(remote_path):
+            return
+        attrs = sftp.stat(remote_path)
+        if stat.S_ISDIR(attrs.st_mode):
+            for name in sftp.listdir(remote_path):
+                self.remove_path(f"{remote_path.rstrip('/')}/{name}")
+            sftp.rmdir(remote_path)
+        else:
+            sftp.remove(remote_path)
+
+    def rename(self, src: str, dst: str) -> None:
+        sftp = self._require()
+        parent = dst.rsplit("/", 1)[0]
+        self.ensure_remote_dir(parent)
+        if self.exists(dst):
+            self.remove_path(dst)
+        sftp.rename(src, dst)
+
+    def collect_metadata(self, remote_path: str) -> PathMetadata:
+        meta = PathMetadata(path=remote_path)
+        if not self.exists(remote_path):
+            return meta
+
+        sftp = self._require()
+        attrs = sftp.stat(remote_path)
+        meta.exists = True
+        meta.is_file = not stat.S_ISDIR(attrs.st_mode)
+
+        if meta.is_file:
+            meta.file_count = 1
+            meta.total_size = int(attrs.st_size or 0)
+            meta.latest_mtime = float(attrs.st_mtime or 0)
+            return meta
+
+        latest = 0.0
+        count = 0
+        size = 0
+
+        def walk(path: str) -> None:
+            nonlocal latest, count, size
+            for entry in sftp.listdir_attr(path):
+                child = f"{path.rstrip('/')}/{entry.filename}"
+                if stat.S_ISDIR(entry.st_mode):
+                    walk(child)
+                else:
+                    count += 1
+                    size += int(entry.st_size or 0)
+                    mtime = float(entry.st_mtime or 0)
+                    if mtime > latest:
+                        latest = mtime
+
+        walk(remote_path)
+        meta.file_count = count
+        meta.total_size = size
+        meta.latest_mtime = latest
+        return meta
+
+    def upload_path(
+        self,
+        local_path: str,
+        remote_path: str,
+        progress: ProgressCallback | None = None,
+    ) -> None:
+        local = Path(local_path)
+        if not local.exists():
+            raise FileNotFoundError(f"Chemin local introuvable : {local_path}")
+
+        if local.is_file():
+            parent = remote_path.rsplit("/", 1)[0]
+            self.ensure_remote_dir(parent)
+            self._upload_file(str(local), remote_path, progress)
+            return
+
+        # Dossier : miroir dans remote_path/
+        self.ensure_remote_dir(remote_path)
+        files = [p for p in local.rglob("*") if p.is_file()]
+        total = len(files)
+        for index, file_path in enumerate(files, start=1):
+            rel = file_path.relative_to(local).as_posix()
+            dest = f"{remote_path.rstrip('/')}/{rel}"
+            dest_parent = dest.rsplit("/", 1)[0]
+            self.ensure_remote_dir(dest_parent)
+            self._upload_file(str(file_path), dest, None)
+            if progress:
+                progress(rel, index, total)
+
+    def _upload_file(
+        self,
+        local_file: str,
+        remote_file: str,
+        progress: ProgressCallback | None,
+    ) -> None:
+        sftp = self._require()
+        size = os.path.getsize(local_file)
+
+        def _cb(transferred: int, total: int) -> None:
+            if progress:
+                progress(Path(local_file).name, transferred, total)
+
+        sftp.put(local_file, remote_file, callback=_cb if progress else None)
+        try:
+            mtime = os.path.getmtime(local_file)
+            sftp.utime(remote_file, (mtime, mtime))
+        except Exception:
+            pass
+        _ = size
+
+    def download_path(
+        self,
+        remote_path: str,
+        local_path: str,
+        progress: ProgressCallback | None = None,
+    ) -> None:
+        if not self.exists(remote_path):
+            raise FileNotFoundError(f"Chemin distant introuvable : {remote_path}")
+
+        sftp = self._require()
+        attrs = sftp.stat(remote_path)
+        local = Path(local_path)
+
+        if not stat.S_ISDIR(attrs.st_mode):
+            local.parent.mkdir(parents=True, exist_ok=True)
+            sftp.get(remote_path, str(local))
+            return
+
+        local.mkdir(parents=True, exist_ok=True)
+        files: list[tuple[str, Path]] = []
+
+        def collect(rpath: str, lpath: Path) -> None:
+            for entry in sftp.listdir_attr(rpath):
+                child_r = f"{rpath.rstrip('/')}/{entry.filename}"
+                child_l = lpath / entry.filename
+                if stat.S_ISDIR(entry.st_mode):
+                    child_l.mkdir(parents=True, exist_ok=True)
+                    collect(child_r, child_l)
+                else:
+                    files.append((child_r, child_l))
+
+        collect(remote_path, local)
+        total = len(files)
+        for index, (rfile, lfile) in enumerate(files, start=1):
+            lfile.parent.mkdir(parents=True, exist_ok=True)
+            sftp.get(rfile, str(lfile))
+            if progress:
+                progress(lfile.name, index, total)
+
+    def user_root(self, username: str) -> str:
+        return f"{self.remote_root}/users/{username}"
+
+    def catalog_path(self, username: str) -> str:
+        return f"{self.user_root(username)}/games_catalog.json"
+
+    def game_data_path(self, username: str, game_id: str) -> str:
+        return f"{self.user_root(username)}/games/{game_id}/data"
+
+    def game_archive_path(self, username: str, game_id: str) -> str:
+        return f"{self.user_root(username)}/games/{game_id}/archive"

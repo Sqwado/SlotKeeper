@@ -1,0 +1,91 @@
+"""Prépare les sources + update.json pour une release CI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from bump_version import bump_all, normalize_version  # noqa: E402
+
+VERSION_FILE = ROOT / "core" / "version.py"
+
+
+def patch_github_repo(repo: str) -> None:
+    """Fige owner/repo dans version.py pour l'auto-update du binaire."""
+    text = VERSION_FILE.read_text(encoding="utf-8")
+    text, n = re.subn(
+        r"^GITHUB_REPO\s*=\s*.*$",
+        f'GITHUB_REPO = os.environ.get("SLOTKEEPER_GITHUB_REPO", "{repo}").strip() or "{repo}"',
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n != 1:
+        raise RuntimeError("GITHUB_REPO introuvable dans core/version.py")
+    VERSION_FILE.write_text(text, encoding="utf-8", newline="\n")
+
+
+def write_update_json(
+    version: str,
+    repo: str,
+    tag: str,
+    changelog: str,
+    output: Path,
+) -> None:
+    installer_url = (
+        f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper_setup.exe"
+    )
+    payload = {
+        "latest_version": version,
+        "description": changelog.strip() or f"SlotKeeper {version}",
+        "installer_url": installer_url,
+        "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "features": {},
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--repo", required=True, help="owner/repo")
+    parser.add_argument("--tag", default="")
+    parser.add_argument("--changelog", default="")
+    parser.add_argument(
+        "--update-json",
+        default=str(ROOT / "dist" / "update.json"),
+    )
+    args = parser.parse_args()
+
+    version = normalize_version(args.version)
+    tag = args.tag.strip() or f"v{version}"
+    repo = args.repo.strip()
+
+    touched = bump_all(version)
+    patch_github_repo(repo)
+    write_update_json(
+        version=version,
+        repo=repo,
+        tag=tag,
+        changelog=args.changelog,
+        output=Path(args.update_json),
+    )
+
+    print(f"Prepared version={version} repo={repo} tag={tag}")
+    for path in touched:
+        print(f"  - {path}")
+    print(f"  - {args.update_json}")
+    # silence unused import warning if any tooling complains
+    _ = os
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

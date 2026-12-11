@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Syntax + imports
+        shell: pwsh
+        run: |
+          python -c @"
+          import ast, pathlib, sys
+          root = pathlib.Path('.')
+          for path in root.rglob('*.py'):
+              if any(p in path.parts for p in ('build', 'dist', '__pycache__', '.git')):
+                  continue
+              ast.parse(path.read_text(encoding='utf-8'))
+          sys.path.insert(0, '.')
+          from core.version import APP_VERSION, is_newer
+          from core.updater import fetch_update_info, UpdateCheckWorker
+          from core.config_manager import ConfigManager
+          assert APP_VERSION
+          assert is_newer('9.9.9', '0.0.1')
+          print('verify OK', APP_VERSION)
+          "@

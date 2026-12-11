@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+.venv/
+venv/
+env/
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Local / secrets / machine-specific
+local_machine.json
+update.json
+*.pem
+*.key
+*.ppk
+id_rsa
+id_rsa.pub
+id_ecdsa
+id_ecdsa.pub
+id_ed25519
+id_ed25519.pub
+.env
+.env.*
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp
+*.log
+*.tmp
+*.bak
+*_backup_local*
+
+# Local concept exports (keep SVG + official PNG/ICO)
+assets/logo-mark-concept.png

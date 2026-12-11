@@ -1,0 +1,70 @@
+; SlotKeeper — installateur Inno Setup
+; Icône : méthode standard Inno (FAQ + docs SetupIconFile)
+;   SetupIconFile=icon.ico          → icône du setup.exe
+;   UninstallDisplayIcon={app}\exe  → icône dans Apps & fonctionnalités
+;
+; Le .ico doit contenir au moins 16, 32, 48, 64, 256 (recommandation officielle).
+
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
+
+#define MyAppName "SlotKeeper"
+#define MyAppPublisher "SlotKeeper"
+#ifndef MyAppURL
+  #define MyAppURL "https://github.com/OWNER/SlotKeeper"
+#endif
+#define MyAppExeName "SlotKeeper.exe"
+
+[Setup]
+AppId={{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}
+DefaultDirName={localappdata}\Programs\{#MyAppName}
+UninstallDisplayIcon={app}\{#MyAppExeName}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DisableProgramGroupPage=yes
+; Install per-user : compatible avec la clé HKCU Run (autostart), sans warning UsedUserAreas.
+PrivilegesRequired=lowest
+OutputDir=..\dist
+OutputBaseFilename=SlotKeeper_setup
+SetupIconFile=icon.ico
+SolidCompression=yes
+WizardStyle=modern
+RestartIfNeededByRun=true
+CloseApplications=force
+RestartApplications=yes
+DisableFinishedPage=no
+DisableWelcomePage=yes
+VersionInfoVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoProductName={#MyAppName}
+SetupMutex=SlotKeeperSetupMutex
+
+[Languages]
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "Lancer SlotKeeper avec Windows (zone de notification)"; GroupDescription: "Démarrage"; Flags: unchecked
+
+[Files]
+Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\logo-mark-256.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotKeeper"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "Lancer SlotKeeper"; Flags: nowait postinstall skipifsilent

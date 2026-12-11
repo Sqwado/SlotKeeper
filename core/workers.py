@@ -1,0 +1,303 @@
+"""Workers QThread pour opérations SFTP non-bloquantes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import QThread, Signal
+
+from core.catalog_service import CatalogService
+from core.config_manager import ConfigManager
+from core.sftp_service import SftpConnectionInfo, SftpService
+from core.sync_engine import SyncDecision, SyncEngine
+
+
+class TestConnectionWorker(QThread):
+    finished_ok = Signal(str)
+    finished_error = Signal(str)
+
+    def __init__(self, info: SftpConnectionInfo) -> None:
+        super().__init__()
+        self.info = info
+
+    def run(self) -> None:
+        service = SftpService()
+        try:
+            message = service.test_connection(self.info)
+            self.finished_ok.emit(message)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+
+
+class ConnectAndRefreshWorker(QThread):
+    """Connecte, charge le catalogue et compare les jeux installés."""
+
+    finished_ok = Signal(dict)
+    finished_error = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, config: ConfigManager) -> None:
+        super().__init__()
+        self.config = config
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            sftp_cfg = self.config.sftp
+            info = SftpConnectionInfo(
+                host=sftp_cfg["host"],
+                port=int(sftp_cfg.get("port", 22)),
+                username=sftp_cfg["username"],
+                private_key_path=sftp_cfg.get("private_key_path", ""),
+                passphrase=sftp_cfg.get("passphrase", ""),
+                remote_root=sftp_cfg.get("remote_root", "/saves"),
+            )
+            self.progress.emit("Connexion SFTP…")
+            sftp.connect(info)
+
+            username = self.config.active_user
+            if not username:
+                raise ValueError("Aucun profil utilisateur actif.")
+
+            catalog_svc = CatalogService(sftp)
+            self.progress.emit("Lecture du catalogue…")
+            catalog_svc.ensure_user_structure(username)
+            catalog = catalog_svc.read_catalog(username)
+            remote_users = catalog_svc.list_remote_users()
+
+            installed = self.config.get_installed_games(username)
+            sync = SyncEngine(sftp)
+            comparisons: dict[str, dict[str, Any]] = {}
+
+            for game_id, local_info in installed.items():
+                self.progress.emit(f"Comparaison : {game_id}")
+                comparison = sync.compare(
+                    game_id=game_id,
+                    local_save_path=local_info["local_save_path"],
+                    username=username,
+                )
+                comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
+
+            unlinked = catalog_svc.get_unlinked_games(username, installed.keys())
+
+            payload = {
+                "catalog": catalog,
+                "remote_users": remote_users,
+                "comparisons": comparisons,
+                "unlinked": unlinked,
+            }
+            self.finished_ok.emit(payload)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+        finally:
+            sftp.disconnect()
+
+
+class SyncActionWorker(QThread):
+    """Exécute upload/download selon une décision SyncDecision."""
+
+    finished_ok = Signal(str, str)  # game_id, action
+    finished_error = Signal(str, str)  # game_id, error
+    progress = Signal(str, str)  # game_id, message
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        game_id: str,
+        decision: SyncDecision,
+        local_save_path: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+        self.decision = decision
+        self.local_save_path = local_save_path
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            sftp_cfg = self.config.sftp
+            info = SftpConnectionInfo(
+                host=sftp_cfg["host"],
+                port=int(sftp_cfg.get("port", 22)),
+                username=sftp_cfg["username"],
+                private_key_path=sftp_cfg.get("private_key_path", ""),
+                passphrase=sftp_cfg.get("passphrase", ""),
+                remote_root=sftp_cfg.get("remote_root", "/saves"),
+            )
+            self.progress.emit(self.game_id, "Connexion…")
+            sftp.connect(info)
+
+            username = self.config.active_user
+            game = self.config.get_game(self.game_id, username)
+            local_path = self.local_save_path or (game or {}).get("local_save_path")
+            if not local_path:
+                raise ValueError("Chemin de sauvegarde local manquant.")
+
+            settings = self.config.app_settings
+            sync = SyncEngine(sftp)
+
+            def _progress(name: str, current: int, total: int) -> None:
+                self.progress.emit(self.game_id, f"{name} ({current}/{total})")
+
+            action = sync.apply_decision(
+                decision=self.decision,
+                game_id=self.game_id,
+                local_save_path=local_path,
+                username=username,
+                keep_local_backup=bool(settings.get("keep_local_backup", True)),
+                max_archives=int(settings.get("max_remote_archives", 5)),
+                progress=_progress,
+            )
+            self.finished_ok.emit(self.game_id, action)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(self.game_id, str(exc))
+        finally:
+            sftp.disconnect()
+
+
+class PublishGameWorker(QThread):
+    """Publie un nouveau jeu dans le catalogue et upload optionnel."""
+
+    finished_ok = Signal(str)
+    finished_error = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        game_id: str,
+        name: str,
+        exe_path: str,
+        local_save_path: str,
+        upload_now: bool,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+        self.name = name
+        self.exe_path = exe_path
+        self.local_save_path = local_save_path
+        self.upload_now = upload_now
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            sftp_cfg = self.config.sftp
+            info = SftpConnectionInfo(
+                host=sftp_cfg["host"],
+                port=int(sftp_cfg.get("port", 22)),
+                username=sftp_cfg["username"],
+                private_key_path=sftp_cfg.get("private_key_path", ""),
+                passphrase=sftp_cfg.get("passphrase", ""),
+                remote_root=sftp_cfg.get("remote_root", "/saves"),
+            )
+            self.progress.emit("Connexion SFTP…")
+            sftp.connect(info)
+
+            username = self.config.active_user
+            catalog_svc = CatalogService(sftp)
+            template, is_single = CatalogService.build_template_from_local(self.local_save_path)
+            from pathlib import Path
+
+            self.progress.emit("Publication du catalogue…")
+            catalog_svc.upsert_game_entry(
+                username=username,
+                game_id=self.game_id,
+                name=self.name,
+                exe_name=Path(self.exe_path).name,
+                save_template_path=template,
+                is_single_file=is_single,
+                machine_name=self.config.machine_name,
+            )
+
+            self.config.upsert_game(
+                game_id=self.game_id,
+                exe_path=self.exe_path,
+                local_save_path=self.local_save_path,
+                user=username,
+            )
+
+            if self.upload_now:
+                self.progress.emit("Upload de la sauvegarde…")
+                sync = SyncEngine(sftp)
+                sync.upload_local_to_cloud(
+                    game_id=self.game_id,
+                    local_save_path=self.local_save_path,
+                    username=username,
+                    max_archives=int(self.config.app_settings.get("max_remote_archives", 5)),
+                    archive_existing=True,
+                )
+
+            self.finished_ok.emit(self.game_id)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+        finally:
+            sftp.disconnect()
+
+
+class LinkCloudGameWorker(QThread):
+    """Lie un jeu Cloud localement et télécharge optionnellement la save."""
+
+    finished_ok = Signal(str)
+    finished_error = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        game_id: str,
+        exe_path: str,
+        local_save_path: str,
+        download_now: bool,
+        create_path: bool,
+        is_single_file: bool,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+        self.exe_path = exe_path
+        self.local_save_path = local_save_path
+        self.download_now = download_now
+        self.create_path = create_path
+        self.is_single_file = is_single_file
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            if self.create_path:
+                CatalogService.create_local_save_path(self.local_save_path, self.is_single_file)
+
+            self.config.upsert_game(
+                game_id=self.game_id,
+                exe_path=self.exe_path,
+                local_save_path=self.local_save_path,
+            )
+
+            if not self.download_now:
+                self.finished_ok.emit(self.game_id)
+                return
+
+            sftp_cfg = self.config.sftp
+            info = SftpConnectionInfo(
+                host=sftp_cfg["host"],
+                port=int(sftp_cfg.get("port", 22)),
+                username=sftp_cfg["username"],
+                private_key_path=sftp_cfg.get("private_key_path", ""),
+                passphrase=sftp_cfg.get("passphrase", ""),
+                remote_root=sftp_cfg.get("remote_root", "/saves"),
+            )
+            self.progress.emit("Téléchargement Cloud…")
+            sftp.connect(info)
+            sync = SyncEngine(sftp)
+            sync.download_cloud_to_local(
+                game_id=self.game_id,
+                local_save_path=self.local_save_path,
+                username=self.config.active_user,
+                keep_local_backup=bool(self.config.app_settings.get("keep_local_backup", True)),
+            )
+            self.finished_ok.emit(self.game_id)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+        finally:
+            sftp.disconnect()

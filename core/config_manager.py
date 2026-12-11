@@ -1,0 +1,236 @@
+"""Lecture/écriture de local_machine.json et normalisation des chemins Windows."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "SlotKeeper"
+CONFIG_FILENAME = "local_machine.json"
+
+ENV_VARS = (
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "PUBLIC",
+    "TEMP",
+    "TMP",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+)
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "machine_name": "",
+    "active_user": "",
+    "sftp": {
+        "host": "",
+        "port": 22,
+        "username": "",
+        "private_key_path": "",
+        "passphrase": "",
+        "remote_root": "/saves",
+    },
+    "app_settings": {
+        "start_with_windows": False,
+        "start_minimized_to_tray": False,
+        "sync_on_app_startup": True,
+        "check_updates_on_startup": True,
+        "keep_local_backup": True,
+        "max_remote_archives": 5,
+        "theme": "system",
+        "language": "system",
+    },
+    "user_profiles": {},
+}
+
+
+def get_config_path() -> Path:
+    """Chemin de config : APPDATA\\SlotKeeper, sinon à côté de l'exécutable."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        path = Path(appdata) / APP_NAME / CONFIG_FILENAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    base = Path(__file__).resolve().parent.parent
+    return base / CONFIG_FILENAME
+
+
+def expand_env_path(path: str) -> str:
+    """Développe %VAR% et ~ dans un chemin Windows."""
+    if not path:
+        return path
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        value = os.environ.get(name) or os.environ.get(name.upper()) or os.environ.get(name.lower())
+        return value if value else match.group(0)
+
+    expanded = re.sub(r"%([^%]+)%", _replace, path)
+    expanded = os.path.expanduser(expanded)
+    expanded = os.path.expandvars(expanded)
+    return str(Path(expanded))
+
+
+def normalize_to_template(path: str) -> str:
+    """Remplace les préfixes utilisateur connus par des variables %ENV%."""
+    if not path:
+        return path
+
+    resolved = str(Path(expand_env_path(path)))
+    candidates: list[tuple[str, str]] = []
+
+    for var in ENV_VARS:
+        value = os.environ.get(var)
+        if not value:
+            continue
+        prefix = str(Path(value))
+        candidates.append((prefix, f"%{var}%"))
+
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+
+    for prefix, token in candidates:
+        if resolved.lower().startswith(prefix.lower()):
+            remainder = resolved[len(prefix) :]
+            if remainder.startswith(("\\", "/")):
+                remainder = remainder[1:]
+            return str(Path(token) / remainder) if remainder else token
+
+    return resolved
+
+
+def slugify_game_id(name: str) -> str:
+    """Génère un identifiant de jeu stable à partir du nom affiché."""
+    slug = name.strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", slug)
+    slug = slug.strip("-")
+    return slug or "game"
+
+
+class ConfigManager:
+    """Gestionnaire de configuration locale (local_machine.json)."""
+
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.path = config_path or get_config_path()
+        self.data: dict[str, Any] = deepcopy(DEFAULT_CONFIG)
+        self.load()
+
+    def load(self) -> dict[str, Any]:
+        if self.path.exists():
+            with self.path.open("r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            self.data = self._merge_defaults(loaded)
+        else:
+            self.data = deepcopy(DEFAULT_CONFIG)
+            if not self.data["machine_name"]:
+                self.data["machine_name"] = socket.gethostname()
+            self.save()
+        return self.data
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as handle:
+            json.dump(self.data, handle, indent=2, ensure_ascii=False)
+
+    def _merge_defaults(self, loaded: dict[str, Any]) -> dict[str, Any]:
+        merged = deepcopy(DEFAULT_CONFIG)
+        for key, value in loaded.items():
+            if key in ("sftp", "app_settings") and isinstance(value, dict):
+                merged[key].update(value)
+            else:
+                merged[key] = value
+        if not merged.get("machine_name"):
+            merged["machine_name"] = socket.gethostname()
+        return merged
+
+    # --- Accesseurs ---
+
+    @property
+    def machine_name(self) -> str:
+        return self.data.get("machine_name") or socket.gethostname()
+
+    @property
+    def active_user(self) -> str:
+        return self.data.get("active_user", "")
+
+    @active_user.setter
+    def active_user(self, value: str) -> None:
+        self.data["active_user"] = value.strip()
+        if value and value not in self.data["user_profiles"]:
+            self.data["user_profiles"][value] = {"installed_games": {}}
+        self.save()
+
+    @property
+    def sftp(self) -> dict[str, Any]:
+        return self.data["sftp"]
+
+    @property
+    def app_settings(self) -> dict[str, Any]:
+        return self.data["app_settings"]
+
+    def update_sftp(self, **kwargs: Any) -> None:
+        self.data["sftp"].update(kwargs)
+        self.save()
+
+    def update_app_settings(self, **kwargs: Any) -> None:
+        self.data["app_settings"].update(kwargs)
+        self.save()
+
+    def list_users(self) -> list[str]:
+        return sorted(self.data.get("user_profiles", {}).keys())
+
+    def ensure_user(self, username: str) -> None:
+        username = username.strip()
+        if not username:
+            return
+        profiles = self.data.setdefault("user_profiles", {})
+        if username not in profiles:
+            profiles[username] = {"installed_games": {}}
+            self.save()
+
+    def get_installed_games(self, user: str | None = None) -> dict[str, Any]:
+        user = user or self.active_user
+        if not user:
+            return {}
+        profile = self.data.get("user_profiles", {}).get(user, {})
+        return profile.get("installed_games", {})
+
+    def get_game(self, game_id: str, user: str | None = None) -> dict[str, Any] | None:
+        return self.get_installed_games(user).get(game_id)
+
+    def upsert_game(
+        self,
+        game_id: str,
+        exe_path: str,
+        local_save_path: str,
+        user: str | None = None,
+    ) -> None:
+        user = user or self.active_user
+        if not user:
+            raise ValueError("Aucun utilisateur actif.")
+        self.ensure_user(user)
+        games = self.data["user_profiles"][user].setdefault("installed_games", {})
+        games[game_id] = {
+            "exe_path": exe_path,
+            "local_save_path": local_save_path,
+        }
+        self.save()
+
+    def remove_game(self, game_id: str, user: str | None = None) -> None:
+        user = user or self.active_user
+        games = self.get_installed_games(user)
+        if game_id in games:
+            del self.data["user_profiles"][user]["installed_games"][game_id]
+            self.save()
+
+    def get_expanded_private_key_path(self) -> str:
+        return expand_env_path(self.sftp.get("private_key_path", ""))
+
+    def get_expanded_save_path(self, path: str) -> str:
+        return expand_env_path(path)

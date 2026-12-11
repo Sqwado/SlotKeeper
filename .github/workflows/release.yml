@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version semver (ex: 1.0.1) — sans préfixe v"
+        required: true
+        type: string
+      changelog:
+        description: "Notes de version (changelog court)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}".Trim().TrimStart('v','V')
+          } else {
+            $ver = "${{ github.ref_name }}".Trim().TrimStart('v','V')
+          }
+          if (-not $ver) { throw "Version manquante" }
+          $tag = "v$ver"
+          $notes = "${{ inputs.changelog }}"
+          if (-not $notes) { $notes = "SlotKeeper $ver" }
+          "version=$ver"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "changelog<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notes           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "EOF"            | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release $tag ($ver)"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Inject version + repo into sources
+        shell: pwsh
+        run: |
+          python scripts/prepare_release.py `
+            --version "${{ steps.meta.outputs.version }}" `
+            --repo "${{ github.repository }}" `
+            --tag "${{ steps.meta.outputs.tag }}" `
+            --changelog "${{ steps.meta.outputs.changelog }}" `
+            --update-json "dist/update.json"
+
+      - name: Build SlotKeeper.exe (PyInstaller)
+        shell: pwsh
+        run: |
+          python -m pip install Pillow
+          python scripts/build_icons.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name SlotKeeper `
+            --icon icon.ico `
+            --add-data "icon.ico;." `
+            --add-data "installer/icon.ico;installer" `
+            --add-data "assets/logo-mark-256.png;assets" `
+            --add-data "assets/logo.svg;assets" `
+            --collect-all PySide6 `
+            --hidden-import=paramiko `
+            --hidden-import=psutil `
+            --hidden-import=PySide6.QtCore `
+            --hidden-import=PySide6.QtGui `
+            --hidden-import=PySide6.QtWidgets `
+            --hidden-import=PySide6.QtNetwork `
+            main.py
+          if (-not (Test-Path "dist/SlotKeeper.exe")) { throw "SlotKeeper.exe manquant" }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /? | Select-Object -First 1
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DMyAppURL=https://github.com/${{ github.repository }}" `
+            "installer\SlotKeeper.iss"
+          if (-not (Test-Path "dist/SlotKeeper_setup.exe")) { throw "SlotKeeper_setup.exe manquant" }
+
+      - name: Ensure update.json present
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/update.json")) {
+            python scripts/prepare_release.py `
+              --version "${{ steps.meta.outputs.version }}" `
+              --repo "${{ github.repository }}" `
+              --tag "${{ steps.meta.outputs.tag }}" `
+              --changelog "${{ steps.meta.outputs.changelog }}" `
+              --update-json "dist/update.json"
+          }
+          Get-Content dist/update.json
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SlotKeeper ${{ steps.meta.outputs.version }}
+          body: ${{ steps.meta.outputs.changelog }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/SlotKeeper_setup.exe
+            dist/SlotKeeper.exe
+            dist/update.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,46 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" fill="none">
+  <g transform="translate(8,8) scale(0.80)">
+    <path fill="#2F6FED" d="
+      M178.5 86.5
+      C171.2 64.8 151.6 50 128 50
+      C108.2 50 90.8 60.2 81.6 75.8
+      C77.6 73.9 73.2 72.8 68.5 72.8
+      C50.1 72.8 35 87.9 35 106.3
+      C35 109.8 35.6 113.1 36.6 116.2
+      C22.9 121.4 13 134.5 13 150
+      C13 170.4 29.6 187 50 187
+      H186
+      C210.3 187 230 167.3 230 143
+      C230 121.2 213.8 103.1 192.8 100.4
+      C191.6 94.9 185.9 88.9 178.5 86.5
+      Z"/>
+    <rect x="58" y="104" width="108" height="16" rx="8" fill="#FFFFFF"/>
+    <rect x="58" y="130" width="108" height="16" rx="8" fill="#FFFFFF"/>
+    <rect x="58" y="156" width="78" height="16" rx="8" fill="#FFFFFF"/>
+    <circle cx="74" cy="112" r="4" fill="#2F6FED"/>
+    <circle cx="74" cy="138" r="4" fill="#2F6FED"/>
+    <circle cx="74" cy="164" r="4" fill="#2F6FED"/>
+    <circle cx="186" cy="168" r="28" fill="#173B8A"/>
+    <circle cx="186" cy="168" r="21" fill="#FFFFFF"/>
+    <g transform="translate(186 168) scale(1.35) translate(-12 -12)">
+      <path fill="#2F6FED" d="
+        M12 4V1L8 5l4 4V6
+        c3.31 0 6 2.69 6 6
+        c0 1.01-0.25 1.97-0.7 2.8
+        l1.46 1.46
+        C19.54 15.03 20 13.57 20 12
+        c0-4.42-3.58-8-8-8z
+        M12 18
+        c-3.31 0-6-2.69-6-6
+        c0-1.01 0.25-1.97 0.7-2.8
+        L5.24 7.74
+        C4.46 8.97 4 10.43 4 12
+        c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
+    </g>
+  </g>
+  <text x="230" y="128" font-family="Segoe UI, Inter, Arial, sans-serif"
+        font-size="72" font-weight="700" fill="#E8ECF1" letter-spacing="-1.5">SlotKeeper</text>
+  <text x="234" y="168" font-family="Segoe UI, Inter, Arial, sans-serif"
+        font-size="20" font-weight="600" fill="#8B97A6" letter-spacing="4">SAVE SYNC</text>
+</svg>
