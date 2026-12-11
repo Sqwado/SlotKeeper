@@ -107,6 +107,11 @@ class ConnectAndRefreshWorker(QThread):
             self.progress.emit("Lecture du catalogue…")
             catalog_svc.ensure_user_structure(username)
             catalog = catalog_svc.read_catalog(username)
+            removed_dupes = catalog_svc.cleanup_duplicate_catalog_entries(username, catalog)
+            if removed_dupes:
+                self.progress.emit(
+                    f"Doublons catalogue retirés : {', '.join(removed_dupes)}"
+                )
             remote_users = catalog_svc.list_remote_users()
 
             sync = SyncEngine(sftp)
@@ -130,8 +135,14 @@ class ConnectAndRefreshWorker(QThread):
                     comparisons[game_id] = _comparison_error_payload(game_id, exc)
                     self.progress.emit(f"Erreur {game_id} : {exc}")
 
+            installed_saves: list[str] = []
+            for local_info in installed.values():
+                installed_saves.extend(ConfigManager.game_all_save_paths(local_info))
             unlinked = catalog_svc.get_unlinked_games(
-                username, installed.keys(), catalog=catalog
+                username,
+                installed.keys(),
+                catalog=catalog,
+                installed_save_paths=installed_saves,
             )
             for game_id, info in unlinked.items():
                 info["has_cloud_save"] = sync.cloud_save_exists(username, game_id)

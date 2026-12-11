@@ -895,10 +895,23 @@ class MainWindow(QMainWindow):
             dialog = GameDialog(self)
             if dialog.exec() != dialog.DialogCode.Accepted:
                 return
+            # Réutilise l'id catalogue si même template (évite death-stranding-2-2 après un échec)
+            from core.catalog_service import CatalogService
+
+            preview = dialog.result_data(existing_ids=[])
+            template, _ = CatalogService.build_template_from_local(
+                preview["local_save_path"]
+            )
+            reuse_id = CatalogService.find_game_id_by_template(
+                self.catalog.get("games") or {}, template
+            )
             existing = set(self.config.get_installed_games().keys()) | set(
                 self.catalog.get("games", {}).keys()
             )
-            data = dialog.result_data(existing_ids=existing)
+            data = dialog.result_data(
+                existing_ids=existing,
+                game_id=reuse_id,
+            )
             self.statusBar().showMessage("Publication du jeu…")
             worker = PublishGameWorker(
                 config=self.config,

@@ -12,6 +12,7 @@ from core.config_manager import expand_env_path, normalize_to_template
 from core.sftp_service import SftpService
 
 HEX_ID_RE = re.compile(r"^[0-9A-Fa-f]{6,16}$")
+_NUMBERED_ID_RE = re.compile(r"-\d+$")
 
 
 class CatalogService:
@@ -104,20 +105,130 @@ class CatalogService:
             del catalog["games"][game_id]
             self.write_catalog(username, catalog)
 
+    @staticmethod
+    def template_key(template_path: str) -> str:
+        """Clé stable pour comparer deux save_template_path."""
+        return (template_path or "").replace("\\", "/").strip().lower()
+
+    @staticmethod
+    def prefer_game_id(game_ids: list[str]) -> str:
+        """Préfère l'id de base (sans -2) puis le plus court."""
+
+        def sort_key(gid: str) -> tuple[int, int, str]:
+            numbered = 1 if _NUMBERED_ID_RE.search(gid) else 0
+            return (numbered, len(gid), gid.lower())
+
+        return sorted(game_ids, key=sort_key)[0]
+
+    @classmethod
+    def find_game_id_by_template(
+        cls,
+        games: dict[str, Any],
+        template_path: str,
+    ) -> str | None:
+        key = cls.template_key(template_path)
+        if not key:
+            return None
+        matches = [
+            gid
+            for gid, info in games.items()
+            if cls.template_key(str(info.get("save_template_path") or "")) == key
+        ]
+        if not matches:
+            return None
+        return cls.prefer_game_id(matches)
+
+    @classmethod
+    def dedupe_games_by_template(
+        cls,
+        games: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Une entrée catalogue par template — retourne (games, ids_supprimés)."""
+        buckets: dict[str, list[str]] = {}
+        for gid, info in games.items():
+            key = cls.template_key(str(info.get("save_template_path") or ""))
+            if not key:
+                key = f"__id__:{gid.lower()}"
+            buckets.setdefault(key, []).append(gid)
+
+        kept: dict[str, Any] = {}
+        removed: list[str] = []
+        for ids in buckets.values():
+            prefer = cls.prefer_game_id(ids)
+            kept[prefer] = games[prefer]
+            for gid in ids:
+                if gid != prefer:
+                    removed.append(gid)
+        return kept, removed
+
+    def cleanup_duplicate_catalog_entries(self, username: str, catalog: dict[str, Any]) -> list[str]:
+        """Déduplique le catalogue distant (échecs d'ajout répétés → ids -2, -3…)."""
+        games = dict(catalog.get("games") or {})
+        buckets: dict[str, list[str]] = {}
+        for gid, info in games.items():
+            key = self.template_key(str(info.get("save_template_path") or ""))
+            if not key:
+                key = f"__id__:{gid.lower()}"
+            buckets.setdefault(key, []).append(gid)
+
+        kept: dict[str, Any] = {}
+        removed: list[str] = []
+        for ids in buckets.values():
+            if len(ids) == 1:
+                kept[ids[0]] = games[ids[0]]
+                continue
+            # Préfère l'entrée qui a déjà une save Cloud, sinon l'id de base
+            with_cloud = [
+                gid
+                for gid in ids
+                if self.sftp.exists(self.sftp.game_data_path(username, gid))
+                or self.sftp.exists(self.sftp.game_dir_path(username, gid))
+            ]
+            prefer = self.prefer_game_id(with_cloud or ids)
+            kept[prefer] = games[prefer]
+            for gid in ids:
+                if gid != prefer:
+                    removed.append(gid)
+
+        if not removed:
+            return []
+        catalog["games"] = kept
+        self.write_catalog(username, catalog)
+        return removed
+
     def get_unlinked_games(
         self,
         username: str,
         installed_game_ids: set[str] | list[str],
         catalog: dict[str, Any] | None = None,
+        *,
+        installed_save_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         # catalog déjà chargé évite une 2ᵉ lecture SFTP
         data = catalog if catalog is not None else self.read_catalog(username)
         installed = set(installed_game_ids)
-        return {
+        games = data.get("games", {})
+        # Masque les entrées Cloud dont le template est déjà lié localement
+        installed_templates: set[str] = set()
+        for gid in installed:
+            info = games.get(gid) or {}
+            key = self.template_key(str(info.get("save_template_path") or ""))
+            if key:
+                installed_templates.add(key)
+        for raw in installed_save_paths or []:
+            key = self.template_key(normalize_to_template(str(raw or "")))
+            if key:
+                installed_templates.add(key)
+
+        candidates = {
             game_id: info
-            for game_id, info in data.get("games", {}).items()
+            for game_id, info in games.items()
             if game_id not in installed
+            and self.template_key(str(info.get("save_template_path") or ""))
+            not in installed_templates
         }
+        deduped, _removed = self.dedupe_games_by_template(candidates)
+        return deduped
 
     @staticmethod
     def build_template_from_local(local_save_path: str) -> tuple[str, bool]:

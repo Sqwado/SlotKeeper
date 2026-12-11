@@ -2,6 +2,27 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.20 — 2026-12-11
+
+### Summary
+
+> - Plus de doublons Cloud après un échec d’ajout (ex. Death Stranding ×2 « Non lié »).
+
+### Fixed
+
+#### Catalogue
+- Dédup automatique à l’actualisation (même `save_template_path` → une seule entrée)
+- Réutilisation de l’id catalogue existant à l’ajout (plus de `…-2`, `…-3`)
+- Masquage des entrées Cloud déjà couvertes par un jeu lié (même template)
+
+#### Quality
+- Ternaire imbriqué Sonar retiré dans `_recover_failed_text_write`
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.19, ou installez `SlotKeeper_setup.exe` 1.0.20
+2. **Actualiser** une fois pour purger les doublons déjà présents dans le catalogue
+
 ## 1.0.19 — 2026-12-11
 
 ### Summary

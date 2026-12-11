@@ -306,8 +306,11 @@ class SftpService:
             except OSError:
                 pass
             return
-        restore = bak if self.exists(bak) else (tmp if self.exists(tmp) else "")
-        if not restore:
+        if self.exists(bak):
+            restore = bak
+        elif self.exists(tmp):
+            restore = tmp
+        else:
             return
         try:
             sftp.rename(restore, remote_path)
