@@ -79,6 +79,8 @@ class ConnectAndRefreshWorker(QThread):
                 comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
 
             unlinked = catalog_svc.get_unlinked_games(username, installed.keys())
+            for game_id, info in unlinked.items():
+                info["has_cloud_save"] = sync.cloud_save_exists(username, game_id)
 
             payload = {
                 "catalog": catalog,
@@ -264,6 +266,7 @@ class LinkCloudGameWorker(QThread):
 
     def run(self) -> None:
         sftp = SftpService()
+        linked = False
         try:
             if self.create_path:
                 CatalogService.create_local_save_path(self.local_save_path, self.is_single_file)
@@ -273,6 +276,7 @@ class LinkCloudGameWorker(QThread):
                 exe_path=self.exe_path,
                 local_save_path=self.local_save_path,
             )
+            linked = True
 
             if not self.download_now:
                 self.finished_ok.emit(self.game_id)
@@ -290,14 +294,29 @@ class LinkCloudGameWorker(QThread):
             self.progress.emit("Téléchargement Cloud…")
             sftp.connect(info)
             sync = SyncEngine(sftp)
+            username = self.config.active_user
+            if not sync.cloud_save_exists(username, self.game_id):
+                # Jeu au catalogue mais aucune save uploadée : liaison OK sans téléchargement
+                self.progress.emit("Aucune save Cloud — liaison locale seule")
+                self.finished_ok.emit(self.game_id)
+                return
+
             sync.download_cloud_to_local(
                 game_id=self.game_id,
                 local_save_path=self.local_save_path,
-                username=self.config.active_user,
+                username=username,
                 keep_local_backup=bool(self.config.app_settings.get("keep_local_backup", True)),
             )
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001
-            self.finished_error.emit(str(exc))
+            if linked:
+                # Ne pas laisser une config locale orpheline d'un échec réseau mid-download
+                # sauf si la save cloud manquait déjà (géré plus haut).
+                self.finished_error.emit(
+                    f"{exc}\n\nLe jeu a tout de même été ajouté localement. "
+                    "Vous pourrez synchroniser plus tard."
+                )
+            else:
+                self.finished_error.emit(str(exc))
         finally:
             sftp.disconnect()

@@ -22,6 +22,7 @@ REM Pas de --collect-all PySide6 : ça tire WebEngine/3D/QML/SQL et génère des
   --add-data "installer/icon.ico;installer" ^
   --add-data "assets/logo-mark-256.png;assets" ^
   --add-data "assets/logo.svg;assets" ^
+  --add-data "assets/ui;assets/ui" ^
   --add-data "ui/locales;ui/locales" ^
   --hidden-import=paramiko --hidden-import=psutil ^
   --hidden-import=PySide6.QtCore --hidden-import=PySide6.QtGui --hidden-import=PySide6.QtWidgets ^
@@ -54,7 +55,7 @@ if not defined ISCC goto :no_iscc
 
 echo(
 echo Building installer with Inno Setup...
-"%ISCC%" /DMyAppVersion=1.0.0 "installer\SlotKeeper.iss"
+"%ISCC%" /DMyAppVersion=1.0.1 "installer\SlotKeeper.iss"
 if errorlevel 1 goto :installer_fail
 echo Installer: dist\SlotKeeper_setup.exe
 goto :done
@@ -73,7 +74,7 @@ exit /b 1
 :no_iscc
 echo(
 echo Inno Setup not found - skipped installer.
-echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.0 installer\SlotKeeper.iss
+echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.1 installer\SlotKeeper.iss
 goto :done
 
 :done

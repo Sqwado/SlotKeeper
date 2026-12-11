@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 # Bumpée par la CI à chaque tag vX.Y.Z (ne pas y mettre d'infos perso).
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 # Injecté au build CI : "owner/repo". Peut aussi venir de l'env.
 GITHUB_REPO = os.environ.get("SLOTKEEPER_GITHUB_REPO", "").strip()

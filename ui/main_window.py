@@ -142,7 +142,8 @@ class GameCard(QFrame):
             if object_name:
                 btn.setObjectName(object_name)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(callback)
+            # clicked(bool) ne doit pas écraser les args des lambdas (ex. game_id ← False)
+            btn.clicked.connect(lambda *_args, cb=callback: cb())
             btn_col.addWidget(btn)
         btn_col.addStretch(1)
         layout.addLayout(btn_col)
@@ -627,14 +628,19 @@ class MainWindow(QMainWindow):
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _unlink_game(self, game_id: str) -> None:
+        if not game_id or not isinstance(game_id, str):
+            return
         reply = QMessageBox.question(
             self,
             "Retirer le jeu",
             "Retirer ce jeu de la configuration locale ?\n(Les données Cloud resteront intactes.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         self.config.remove_game(game_id)
+        self.comparisons.pop(game_id, None)
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _sync_game(self, game_id: str) -> None:

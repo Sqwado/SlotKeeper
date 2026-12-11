@@ -2,9 +2,41 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
+
+
+def _assets_ui_dir() -> Path:
+    """Dossier des icônes UI (dev + PyInstaller)."""
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here.parent / "assets" / "ui",
+        Path(getattr(__import__("sys"), "_MEIPASS", here.parent)) / "assets" / "ui",
+    ]
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return candidates[0]
+
+
+def _qss_url(path: Path) -> str:
+    return path.resolve().as_posix()
+
+
+def _with_control_icon_urls(sheet: str, theme: str) -> str:
+    ui = _assets_ui_dir()
+    suffix = "dark" if theme == "dark" else "light"
+    mapping = {
+        "__CHEVRON_DOWN__": _qss_url(ui / f"chevron-down-{suffix}.png"),
+        "__SPIN_PLUS__": _qss_url(ui / f"plus-{suffix}.png"),
+        "__SPIN_MINUS__": _qss_url(ui / f"minus-{suffix}.png"),
+    }
+    for key, value in mapping.items():
+        sheet = sheet.replace(key, value)
+    return sheet
 
 DARK_STYLESHEET = """
 * {
@@ -156,11 +188,22 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
     border-color: #2F6FED;
 }
 
+QComboBox {
+    padding-right: 28px;
+}
+
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
     border: none;
-    width: 24px;
-    border-top-right-radius: 8px;
-    border-bottom-right-radius: 8px;
+    width: 28px;
+    background: transparent;
+}
+
+QComboBox::down-arrow {
+    image: url(__CHEVRON_DOWN__);
+    width: 12px;
+    height: 12px;
 }
 
 QComboBox QAbstractItemView {
@@ -169,6 +212,41 @@ QComboBox QAbstractItemView {
     border-radius: 8px;
     selection-background-color: #2F6FED;
     outline: 0;
+}
+
+QSpinBox {
+    padding-right: 28px;
+}
+
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 22px;
+    background: transparent;
+    border: none;
+}
+
+QSpinBox::up-button {
+    subcontrol-position: top right;
+    margin-top: 2px;
+    margin-right: 4px;
+}
+
+QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    margin-bottom: 2px;
+    margin-right: 4px;
+}
+
+QSpinBox::up-arrow {
+    image: url(__SPIN_PLUS__);
+    width: 11px;
+    height: 11px;
+}
+
+QSpinBox::down-arrow {
+    image: url(__SPIN_MINUS__);
+    width: 11px;
+    height: 11px;
 }
 
 QScrollArea {
@@ -196,21 +274,18 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
 
-QGroupBox {
-    background-color: #1A1F27;
-    border: 1px solid #2A3340;
-    border-radius: 12px;
-    margin-top: 12px;
-    padding: 14px 12px 12px 12px;
-    font-weight: 600;
+/* Forme peinte dans SectionFrame (onglet lié) — pas de boîte QSS */
+QWidget#sectionFrame {
+    background: transparent;
+    border: none;
 }
 
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 12px;
-    padding: 0 6px;
-    color: #9AA7B5;
+QLabel#sectionTitle {
     background: transparent;
+    border: none;
+    color: #C5D0DC;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 QStatusBar {
@@ -222,9 +297,10 @@ QStatusBar {
 QToolTip {
     background-color: #1A1F27;
     color: #E8ECF1;
-    border: 1px solid #2A3340;
-    border-radius: 6px;
-    padding: 4px 8px;
+    border: 1px solid #3D4A5C;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
 }
 
 QDialogButtonBox QPushButton {
@@ -386,11 +462,22 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
     border-color: #2F6FED;
 }
 
+QComboBox {
+    padding-right: 28px;
+}
+
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
     border: none;
-    width: 24px;
-    border-top-right-radius: 8px;
-    border-bottom-right-radius: 8px;
+    width: 28px;
+    background: transparent;
+}
+
+QComboBox::down-arrow {
+    image: url(__CHEVRON_DOWN__);
+    width: 12px;
+    height: 12px;
 }
 
 QComboBox QAbstractItemView {
@@ -400,6 +487,41 @@ QComboBox QAbstractItemView {
     selection-background-color: #2F6FED;
     selection-color: #FFFFFF;
     outline: 0;
+}
+
+QSpinBox {
+    padding-right: 28px;
+}
+
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 22px;
+    background: transparent;
+    border: none;
+}
+
+QSpinBox::up-button {
+    subcontrol-position: top right;
+    margin-top: 2px;
+    margin-right: 4px;
+}
+
+QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    margin-bottom: 2px;
+    margin-right: 4px;
+}
+
+QSpinBox::up-arrow {
+    image: url(__SPIN_PLUS__);
+    width: 11px;
+    height: 11px;
+}
+
+QSpinBox::down-arrow {
+    image: url(__SPIN_MINUS__);
+    width: 11px;
+    height: 11px;
 }
 
 QScrollArea {
@@ -427,22 +549,17 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
 
-QGroupBox {
-    background-color: #FFFFFF;
-    border: 1px solid #D5DCE5;
-    border-radius: 12px;
-    margin-top: 12px;
-    padding: 14px 12px 12px 12px;
-    font-weight: 600;
-    color: #1B2430;
+QWidget#sectionFrame {
+    background: transparent;
+    border: none;
 }
 
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 12px;
-    padding: 0 6px;
-    color: #5C6B7A;
+QLabel#sectionTitle {
     background: transparent;
+    border: none;
+    color: #3D4A5C;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 QStatusBar {
@@ -455,8 +572,9 @@ QToolTip {
     background-color: #FFFFFF;
     color: #1B2430;
     border: 1px solid #C5CDD8;
-    border-radius: 6px;
-    padding: 4px 8px;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
 }
 
 QDialogButtonBox QPushButton {
@@ -514,5 +632,6 @@ def apply_theme(app: QApplication | None = None, preference: str | None = "syste
     _current_theme = resolved
     target = app or QApplication.instance()
     if target is not None:
-        target.setStyleSheet(DARK_STYLESHEET if resolved == "dark" else LIGHT_STYLESHEET)
+        base = DARK_STYLESHEET if resolved == "dark" else LIGHT_STYLESHEET
+        target.setStyleSheet(_with_control_icon_urls(base, resolved))
     return resolved

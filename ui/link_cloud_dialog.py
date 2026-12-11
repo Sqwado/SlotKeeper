@@ -104,7 +104,16 @@ class LinkCloudDialog(QDialog):
         root.addWidget(self.create_path_check)
 
         self.download_check = SwitchRow(tr("link.download_now"))
-        self.download_check.setChecked(True)
+        has_cloud_save = bool(game_info.get("has_cloud_save", True))
+        self.download_check.setChecked(has_cloud_save)
+        if not has_cloud_save:
+            self.download_check.setEnabled(False)
+            self.status_label.setText(
+                self.status_label.text()
+                + "\nAucune sauvegarde Cloud trouvée pour ce jeu "
+                "(le catalogue existe, mais la save n'a pas encore été uploadée). "
+                "Liez le jeu maintenant, puis synchronisez depuis le premier PC."
+            )
         root.addWidget(self.download_check)
 
         buttons = QDialogButtonBox(

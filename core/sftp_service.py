@@ -362,8 +362,29 @@ class SftpService:
     def catalog_path(self, username: str) -> str:
         return f"{self.user_root(username)}/games_catalog.json"
 
+    def games_root(self, username: str) -> str:
+        return f"{self.user_root(username)}/games"
+
+    def game_dir_path(self, username: str, game_id: str) -> str:
+        """Résout le dossier jeu (correspondance exacte, sinon insensible à la casse)."""
+        games = self.games_root(username)
+        exact = f"{games}/{game_id}"
+        if not self.connected:
+            return exact
+        try:
+            if self.exists(exact):
+                return exact
+            if self.exists(games):
+                target = game_id.lower()
+                for name in self.listdir(games):
+                    if name.lower() == target:
+                        return f"{games.rstrip('/')}/{name}"
+        except Exception:  # noqa: BLE001
+            return exact
+        return exact
+
     def game_data_path(self, username: str, game_id: str) -> str:
-        return f"{self.user_root(username)}/games/{game_id}/data"
+        return f"{self.game_dir_path(username, game_id)}/data"
 
     def game_archive_path(self, username: str, game_id: str) -> str:
-        return f"{self.user_root(username)}/games/{game_id}/archive"
+        return f"{self.game_dir_path(username, game_id)}/archive"

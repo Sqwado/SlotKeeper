@@ -2,6 +2,30 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.1 — 2026-12-11
+
+### Summary
+
+> - Correctifs multi-PC : retirer un jeu local et lier une save Cloud depuis un second poste.
+> - Interface paramètres : sections style onglet (titre lié à la zone) + flèches des listes / +/− des nombres.
+> - Résolution Cloud plus tolérante (`data/`, racine du jeu, archives).
+
+### Fixed
+
+#### Sync & Cloud
+- Le bouton **Retirer** n’avait aucun effet (le clic `clicked(bool)` écrasait l’id du jeu par `False`)
+- Liaison depuis le Cloud : plus d’échec « sauvegarde introuvable » quand la save est sous `games/<id>/` (sans `data/`) ou en archive
+- Message d’erreur Cloud plus explicite (Remote root + contenu vu via SFTP)
+
+#### Interface
+- Titres de sections paramètres intégrés à la zone (excroissance type onglet navigateur)
+- Flèches des listes déroulantes et +/− des champs numériques visibles (thème sombre / clair)
+
+### Install
+
+1. Téléchargez `SlotKeeper_setup.exe` depuis cette Release (ou acceptez la MAJ in-app)
+2. Sur le second PC : Paramètres SFTP (même Remote root que le partage) → Configurer le jeu Cloud
+
 ## 1.0.0 — 2026-12-11
 
 ### Summary

@@ -107,6 +107,11 @@ class SwitchRow(QWidget):
     def setChecked(self, checked: bool) -> None:  # noqa: N802
         self.switch.setChecked(checked)
 
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        self.label.setEnabled(enabled)
+        self.switch.setEnabled(enabled)
+
     def setText(self, text: str) -> None:  # noqa: N802
         self.label.setText(text)
 

@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from core.config_manager import ConfigManager
@@ -25,6 +25,7 @@ from core.sftp_service import SftpConnectionInfo
 from core.windows_integration import is_start_with_windows_enabled, set_start_with_windows
 from core.workers import TestConnectionWorker
 from ui.i18n import tr
+from ui.section import SectionFrame
 from ui.switch import SwitchRow
 
 
@@ -36,11 +37,13 @@ class SettingsDialog(QDialog):
         self._test_worker: TestConnectionWorker | None = None
 
         root = QVBoxLayout(self)
-        root.setSpacing(14)
+        root.setSpacing(16)
 
         # --- SFTP ---
-        self.sftp_box = QGroupBox()
-        sftp_form = QFormLayout(self.sftp_box)
+        self.sftp_box = SectionFrame()
+        sftp_host = QWidget()
+        sftp_form = QFormLayout(sftp_host)
+        sftp_form.setContentsMargins(0, 0, 0, 0)
         sftp_form.setSpacing(8)
 
         sftp = config.sftp
@@ -86,19 +89,25 @@ class SettingsDialog(QDialog):
         test_row.addWidget(self.test_label, 1)
         sftp_form.addRow("", test_row)
 
+        self.sftp_box.addWidget(sftp_host)
         root.addWidget(self.sftp_box)
 
         # --- Profil ---
-        self.profile_box = QGroupBox()
-        profile_form = QFormLayout(self.profile_box)
+        self.profile_box = SectionFrame()
+        profile_host = QWidget()
+        profile_form = QFormLayout(profile_host)
+        profile_form.setContentsMargins(0, 0, 0, 0)
         self.active_user_edit = QLineEdit(config.active_user)
         self._active_user_label = QLabel()
         profile_form.addRow(self._active_user_label, self.active_user_edit)
+        self.profile_box.addWidget(profile_host)
         root.addWidget(self.profile_box)
 
         # --- Apparence ---
-        self.appearance_box = QGroupBox()
-        appearance_form = QFormLayout(self.appearance_box)
+        self.appearance_box = SectionFrame()
+        appearance_host = QWidget()
+        appearance_form = QFormLayout(appearance_host)
+        appearance_form.setContentsMargins(0, 0, 0, 0)
         settings = config.app_settings
 
         self.theme_combo = QComboBox()
@@ -121,11 +130,11 @@ class SettingsDialog(QDialog):
         self._lang_label = QLabel()
         appearance_form.addRow(self._theme_label, self.theme_combo)
         appearance_form.addRow(self._lang_label, self.lang_combo)
+        self.appearance_box.addWidget(appearance_host)
         root.addWidget(self.appearance_box)
 
         # --- App ---
-        self.app_box = QGroupBox()
-        app_form = QVBoxLayout(self.app_box)
+        self.app_box = SectionFrame()
 
         self.start_windows = SwitchRow()
         self.start_windows.setChecked(
@@ -148,16 +157,11 @@ class SettingsDialog(QDialog):
         archives_row.addWidget(self.archives_spin)
         archives_row.addStretch(1)
 
-        self.tray_hint = QLabel()
-        self.tray_hint.setObjectName("mutedLabel")
-        self.tray_hint.setWordWrap(True)
-
-        app_form.addWidget(self.start_windows)
-        app_form.addWidget(self.tray_hint)
-        app_form.addWidget(self.sync_startup)
-        app_form.addWidget(self.check_updates)
-        app_form.addWidget(self.keep_backup)
-        app_form.addLayout(archives_row)
+        self.app_box.addWidget(self.start_windows)
+        self.app_box.addWidget(self.sync_startup)
+        self.app_box.addWidget(self.check_updates)
+        self.app_box.addWidget(self.keep_backup)
+        self.app_box.addLayout(archives_row)
         root.addWidget(self.app_box)
 
         self.buttons = QDialogButtonBox(
@@ -198,8 +202,9 @@ class SettingsDialog(QDialog):
 
         self.app_box.setTitle(tr("settings.app"))
         self.start_windows.setText(tr("settings.start_windows"))
-        self.start_windows.setToolTip(tr("settings.start_windows_tip"))
-        self.tray_hint.setText(tr("settings.tray_hint"))
+        # Aide en bulle (tooltip Windows), plus de paragraphe dans la zone
+        tip = f"{tr('settings.start_windows_tip')}\n\n{tr('settings.tray_hint')}"
+        self.start_windows.setToolTip(tip)
         self.sync_startup.setText(tr("settings.sync_startup"))
         self.check_updates.setText(tr("settings.check_updates"))
         self.keep_backup.setText(tr("settings.keep_backup"))
