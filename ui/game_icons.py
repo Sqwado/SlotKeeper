@@ -160,6 +160,28 @@ def _sidecar_candidates(exe: Path) -> list[Path]:
     return [folder / name for name in names]
 
 
+def _exe_candidates(exe_path: str, extra_exe_paths: list[str] | None) -> list[Path]:
+    candidates: list[Path] = []
+    if exe_path:
+        candidates.append(Path(exe_path))
+    for raw in extra_exe_paths or []:
+        if raw:
+            candidates.append(Path(raw))
+    return candidates
+
+
+def _icon_from_exes(exe_candidates: list[Path], size: int) -> QIcon | None:
+    for exe in exe_candidates:
+        for side in _sidecar_candidates(exe):
+            icon = _load_image_file(side, size)
+            if icon is not None:
+                return icon
+        icon = _load_exe_icon(exe, size)
+        if icon is not None:
+            return icon
+    return None
+
+
 def icon_for_game(
     *,
     title: str,
@@ -174,31 +196,13 @@ def icon_for_game(
     if cached is not None and not cached.isNull():
         return cached
 
-    custom = Path(icon_path) if icon_path else None
-    if custom:
-        icon = _load_image_file(custom, size)
-        if icon is not None:
-            _ICON_CACHE[key] = icon
-            return icon
+    icon: QIcon | None = None
+    if icon_path:
+        icon = _load_image_file(Path(icon_path), size)
+    if icon is None:
+        icon = _icon_from_exes(_exe_candidates(exe_path, extra_exe_paths), size)
+    if icon is None:
+        icon = _letter_icon(title, size=size)
 
-    exe_candidates: list[Path] = []
-    if exe_path:
-        exe_candidates.append(Path(exe_path))
-    for raw in extra_exe_paths or []:
-        if raw:
-            exe_candidates.append(Path(raw))
-
-    for exe in exe_candidates:
-        for side in _sidecar_candidates(exe):
-            icon = _load_image_file(side, size)
-            if icon is not None:
-                _ICON_CACHE[key] = icon
-                return icon
-        icon = _load_exe_icon(exe, size)
-        if icon is not None:
-            _ICON_CACHE[key] = icon
-            return icon
-
-    icon = _letter_icon(title, size=size)
     _ICON_CACHE[key] = icon
     return icon

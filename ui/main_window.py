@@ -244,8 +244,11 @@ class MainWindow(QMainWindow):
         self._refresh_pending = False
         self._refresh_pending_conflicts = False
         self._pending_update_info: UpdateInfo | None = None
+        self._pending_update_flush_scheduled = False
+        self._update_check_retries = 0
         self._open_modals: set[str] = set()
         self._startup_update_check = True
+        self._startup_update_done = False
         self._start_minimized = start_minimized
         self._list_sort = str(self.config.app_settings.get("list_sort", "name"))
         self._list_sort_asc = bool(self.config.app_settings.get("list_sort_asc", True))
@@ -292,10 +295,22 @@ class MainWindow(QMainWindow):
                 lambda: self.refresh_from_cloud(auto_conflicts=True, quiet=True),
             )
         if consume_just_updated():
+            self._startup_update_done = True
             return
         if bool(self.config.app_settings.get("check_updates_on_startup", True)):
-            update_delay = 15000 if start_minimized else 10000
-            QTimer.singleShot(update_delay, lambda: self.check_for_updates(manual=False))
+            # Filet de sécurité : si le refresh cloud traîne / échoue, on check quand même.
+            # Le chemin nominal passe par _maybe_startup_update_check après le 1er refresh.
+            update_delay = 20000 if start_minimized else 12000
+            QTimer.singleShot(update_delay, self._maybe_startup_update_check)
+
+    def _maybe_startup_update_check(self) -> None:
+        if self._startup_update_done or self._quit_requested:
+            return
+        if not bool(self.config.app_settings.get("check_updates_on_startup", True)):
+            self._startup_update_done = True
+            return
+        self._startup_update_done = True
+        self.check_for_updates(manual=False)
 
     # ------------------------------------------------------------------ UI
 
@@ -606,9 +621,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Updates
 
     def check_for_updates(self, manual: bool = False) -> None:
-        if self._modal_busy():
-            return
-        if self._update_worker and self._update_worker.isRunning():
+        if self._modal_busy() or (
+            self._update_worker and self._update_worker.isRunning()
+        ):
+            if manual:
+                return
+            # Auto : ne pas abandonner silencieusement (conflits / sync au démarrage)
+            if self._update_check_retries >= 20:
+                return
+            self._update_check_retries += 1
+            QTimer.singleShot(4000, lambda: self.check_for_updates(manual=False))
             return
         if not GITHUB_REPO:
             if manual:
@@ -620,6 +642,7 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        self._update_check_retries = 0
         self._startup_update_check = not manual
         self.statusBar().showMessage("Vérification des mises à jour…")
         worker = UpdateCheckWorker(GITHUB_REPO)
@@ -636,11 +659,25 @@ class MainWindow(QMainWindow):
         )
         worker.start()
 
+    def _schedule_pending_update_flush(self, delay_ms: int = 800) -> None:
+        if self._pending_update_flush_scheduled or not self._pending_update_info:
+            return
+        self._pending_update_flush_scheduled = True
+
+        def _run() -> None:
+            self._pending_update_flush_scheduled = False
+            self._maybe_flush_pending_update()
+            if self._pending_update_info:
+                self._schedule_pending_update_flush(2500)
+
+        QTimer.singleShot(delay_ms, _run)
+
     def _on_update_available(self, info: object, manual: bool = False) -> None:
         if not isinstance(info, UpdateInfo):
             return
         if self._modal_busy():
             self._pending_update_info = info
+            self._schedule_pending_update_flush()
             return
         self.statusBar().showMessage(f"Mise à jour disponible : {info.latest_version}")
         self.tray.showMessage(
@@ -659,6 +696,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Mise à jour {info.latest_version} en attente — ouvrez SlotKeeper pour l'installer"
             )
+            self._schedule_pending_update_flush()
             return
         self._start_update_flow(info)
 
@@ -900,10 +938,15 @@ class MainWindow(QMainWindow):
             self._prompt_conflicts_for_all()
         if not self._maybe_flush_pending_refresh():
             self._maybe_flush_pending_update()
+        # Après le 1er refresh (et les dialogues conflit), proposer la MAJ
+        QTimer.singleShot(600, self._maybe_startup_update_check)
+        self._schedule_pending_update_flush(600)
 
     def _on_refresh_error(self, message: str, quiet: bool = False) -> None:
         self.refresh_btn.setEnabled(True)
         self.statusBar().showMessage("Erreur de connexion")
+        QTimer.singleShot(600, self._maybe_startup_update_check)
+        self._schedule_pending_update_flush(600)
         if quiet and QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.showMessage(
                 "SlotKeeper",
@@ -1300,6 +1343,7 @@ class MainWindow(QMainWindow):
             )
         finally:
             self._end_modal(key)
+            self._schedule_pending_update_flush(400)
 
     def _run_sync_action(
         self,
@@ -1334,11 +1378,15 @@ class MainWindow(QMainWindow):
         msg = f"{self._game_display_name(game_id)} — {labels.get(action, action)}"
         self.statusBar().showMessage(msg)
         self.tray.showMessage("SlotKeeper", msg, QSystemTrayIcon.MessageIcon.Information, 2500)
+        if not self._syncing_games:
+            self._schedule_pending_update_flush(400)
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _on_sync_error(self, game_id: str, error: str) -> None:
         self._syncing_games.discard(game_id)
         self._render_lists()
+        if not self._syncing_games:
+            self._schedule_pending_update_flush(400)
         QMessageBox.critical(self, f"Erreur — {game_id}", error)
 
     # ------------------------------------------------------------------ Watcher

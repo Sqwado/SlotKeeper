@@ -118,7 +118,7 @@ class CatalogService:
             numbered = 1 if _NUMBERED_ID_RE.search(gid) else 0
             return (numbered, len(gid), gid.lower())
 
-        return sorted(game_ids, key=sort_key)[0]
+        return min(game_ids, key=sort_key)
 
     @classmethod
     def find_game_id_by_template(
@@ -161,6 +161,20 @@ class CatalogService:
                     removed.append(gid)
         return kept, removed
 
+    def _ids_with_cloud_save(self, username: str, game_ids: list[str]) -> list[str]:
+        return [
+            gid
+            for gid in game_ids
+            if self.sftp.exists(self.sftp.game_data_path(username, gid))
+            or self.sftp.exists(self.sftp.game_dir_path(username, gid))
+        ]
+
+    def _prefer_duplicate_id(self, username: str, game_ids: list[str]) -> str:
+        if len(game_ids) == 1:
+            return game_ids[0]
+        # Préfère l'entrée qui a déjà une save Cloud, sinon l'id de base
+        return self.prefer_game_id(self._ids_with_cloud_save(username, game_ids) or game_ids)
+
     def cleanup_duplicate_catalog_entries(self, username: str, catalog: dict[str, Any]) -> list[str]:
         """Déduplique le catalogue distant (échecs d'ajout répétés → ids -2, -3…)."""
         games = dict(catalog.get("games") or {})
@@ -174,21 +188,9 @@ class CatalogService:
         kept: dict[str, Any] = {}
         removed: list[str] = []
         for ids in buckets.values():
-            if len(ids) == 1:
-                kept[ids[0]] = games[ids[0]]
-                continue
-            # Préfère l'entrée qui a déjà une save Cloud, sinon l'id de base
-            with_cloud = [
-                gid
-                for gid in ids
-                if self.sftp.exists(self.sftp.game_data_path(username, gid))
-                or self.sftp.exists(self.sftp.game_dir_path(username, gid))
-            ]
-            prefer = self.prefer_game_id(with_cloud or ids)
+            prefer = self._prefer_duplicate_id(username, ids)
             kept[prefer] = games[prefer]
-            for gid in ids:
-                if gid != prefer:
-                    removed.append(gid)
+            removed.extend(gid for gid in ids if gid != prefer)
 
         if not removed:
             return []

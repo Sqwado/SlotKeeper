@@ -115,6 +115,30 @@ def delete_stored_game_icon(game_id: str) -> None:
     _clear_icon_ui_cache()
 
 
+def _resolve_icon_source(source_path: str) -> Path:
+    source = Path(expand_env_path(source_path))
+    if not source.is_file():
+        raise FileNotFoundError(f"Image d'icône introuvable : {source}")
+    suffix = source.suffix.lower()
+    if suffix not in _ICON_SUFFIXES:
+        raise ValueError(f"Format d'icône non supporté : {suffix or '(sans extension)'}")
+    return source
+
+
+def _unlink_icon_siblings(stem: str, *, keep: Path) -> None:
+    """Supprime les autres copies AppData du même jeu (sans clear cache)."""
+    keep_resolved = keep.resolve()
+    for path in get_icons_dir().glob(f"{stem}.*"):
+        if path.suffix.lower() not in _ICON_SUFFIXES:
+            continue
+        if path.resolve() == keep_resolved:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Impossible de supprimer l'icône %s : %s", path, exc)
+
+
 def persist_game_icon(game_id: str, source_path: str) -> str:
     """
     Copie l'image dans %APPDATA%\\SlotKeeper\\icons\\{game_id}.ext.
@@ -125,31 +149,15 @@ def persist_game_icon(game_id: str, source_path: str) -> str:
         delete_stored_game_icon(game_id)
         return ""
 
-    source = Path(expand_env_path(source_raw))
-    if not source.is_file():
-        raise FileNotFoundError(f"Image d'icône introuvable : {source}")
-
-    suffix = source.suffix.lower()
-    if suffix not in _ICON_SUFFIXES:
-        raise ValueError(f"Format d'icône non supporté : {suffix or '(sans extension)'}")
+    source = _resolve_icon_source(source_raw)
+    stem = _safe_icon_stem(game_id)
 
     # Déjà la copie AppData de ce jeu → garder
-    if is_stored_game_icon(source):
-        stem = _safe_icon_stem(game_id)
-        if source.stem == stem:
-            return str(source.resolve())
+    if is_stored_game_icon(source) and source.stem == stem:
+        return str(source.resolve())
 
-    # Ne pas passer par delete_stored_game_icon (évite double clear cache)
-    stem = _safe_icon_stem(game_id)
-    icons = get_icons_dir()
-    for path in icons.glob(f"{stem}.*"):
-        if path.suffix.lower() in _ICON_SUFFIXES and path.resolve() != source.resolve():
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Impossible de supprimer l'icône %s : %s", path, exc)
-
-    dest = icons / f"{stem}{suffix}"
+    _unlink_icon_siblings(stem, keep=source)
+    dest = get_icons_dir() / f"{stem}{source.suffix.lower()}"
     if source.resolve() != dest.resolve():
         shutil.copy2(source, dest)
     _clear_icon_ui_cache()

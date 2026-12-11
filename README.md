@@ -7,8 +7,11 @@ Application desktop Windows pour synchroniser les sauvegardes de jeux entre plus
 ## Fonctionnalités
 
 - Synchronisation manuelle Local ↔ Cloud avec résolution de conflits explicite
-- Surveillance Launch / Close des `.exe` (upload auto à la fermeture du jeu)
-- Catalogue multi-utilisateurs sur le SFTP (`games_catalog.json`)
+- Multi-exécutables et multi-saves par jeu (launchers / miroirs alignés entre eux et avec le Cloud)
+- Surveillance Launch / Close des `.exe` (upload auto à la fermeture, quel que soit le launcher)
+- Catalogue multi-utilisateurs sur le SFTP (`games_catalog.json`) + dédup des doublons Cloud
+- Cartes jeu : icônes (exe / image perso + recadrage), recherche, filtre de statut, tri
+- Édition des jeux déjà liés (chemins, miroirs, icône)
 - System Tray Windows (réduction dans la zone de notification)
 - Démarrage avec Windows (optionnel)
 - Auto-update via **GitHub Releases** + installateur Inno Setup
@@ -25,20 +28,21 @@ Application desktop Windows pour synchroniser les sauvegardes de jeux entre plus
 
 1. Téléchargez `SlotKeeper_setup.exe` depuis la [page Releases](../../releases/latest)
 2. Installez, puis configurez SFTP + profil dans **Paramètres**
-3. Ajoutez un jeu (exécutable + save). Si plusieurs launchers ont chacun leur dossier de save, ajoutez-les en miroirs : SlotKeeper garde tous les dossiers alignés (entre launchers et entre machines)
+3. Ajoutez un jeu : un ou plusieurs **exécutables** + un ou plusieurs **dossiers / fichiers de save**. SlotKeeper aligne les miroirs locaux et le Cloud
 
-Les mises à jour sont proposées automatiquement au démarrage (désactivable dans les paramètres).
+Les mises à jour sont proposées automatiquement au démarrage (désactivable dans les paramètres). Tray → **Vérifier les mises à jour** pour un check manuel.
 
 ## Configuration
 
-La config locale est stockée dans :
+Données locales (non versionnées) :
 
 ```text
-%APPDATA%\SlotKeeper\local_machine.json
+%APPDATA%\SlotKeeper\
+├── local_machine.json   # SFTP, profil, options, jeux liés à cette machine
+└── icons\               # copies des icônes personnalisées
 ```
 
-Elle contient l’accès SFTP, le profil actif, les options et les jeux liés à **cette** machine.  
-Ce fichier n’est **pas** versionné (secrets / chemins locaux).
+`local_machine.json` contient l’accès SFTP, le profil actif, les options et les jeux liés à **cette** machine (secrets / chemins locaux).
 
 ### Arborescence SFTP attendue
 
@@ -111,7 +115,7 @@ py -3.13 -m pytest tests/ -q
 2. Compiler :
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.21 installer\SlotKeeper.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.22 installer\SlotKeeper.iss
 ```
 
 Sortie : `dist\SlotKeeper_setup.exe`
@@ -140,8 +144,9 @@ L’icône est utilisée par :
 
 ### Déployer une version
 
-1. Documente la version dans [`CHANGELOG.md`](CHANGELOG.md) (section `## X.Y.Z`, style résumé + New / Fixed / Install)
-2. Lance :
+1. Analyse **SonarQube locale** OK (`.\scripts\sonar_local.ps1` — voir [`AGENTS.md`](AGENTS.md)) avant commit / deploy ; pas de SonarCloud
+2. Documente la version dans [`CHANGELOG.md`](CHANGELOG.md) (section `## X.Y.Z`, style résumé + New / Fixed / Install)
+3. Lance :
 
 ```powershell
 .\deploy.bat 1.0.1 "Notes courtes (optionnel)"
@@ -157,29 +162,31 @@ Cela :
 La CI produit et publie sur la Release GitHub :
 
 - `SlotKeeper_setup.exe`
-- `SlotKeeper.exe`
-- `update.json`
+- `SlotKeeper-portable.zip`
+- `update.json` (feed auto-update + checksums SHA-256)
 
-Les clients installés interrogent `releases/latest` et proposent l’installation silencieuse de la nouvelle version.
+Les clients installés interrogent `releases/latest` (via `update.json`, sinon l’API Releases) et proposent la mise à jour.
 
 ### Workflows GitHub Actions
 
 | Workflow | Déclencheur | Rôle |
 |----------|-------------|------|
 | `CI` | push / PR | vérifie syntaxe + imports |
-| `Release` | tag `v*` ou manuel | build exe + setup + publish Release |
+| `Release` | tag `v*` ou manuel | build onedir + setup + publish Release |
 
 ## Structure
 
 ```text
 SlotKeeper/
 ├── main.py
-├── core/                 # config, SFTP, sync, watcher, updater
-├── ui/                   # fenêtres PySide6 (Qt)
+├── core/                 # config, SFTP, sync, catalogue, watcher, updater
+├── ui/                   # fenêtres PySide6 (Qt), locales, icônes jeu
 ├── assets/               # logo SVG/PNG
 ├── installer/            # Inno Setup + icon.ico
-├── scripts/              # build_icons, prepare_release
+├── scripts/              # bump_version, build_icons, tests update locaux
+├── tests/
 ├── .github/workflows/    # CI + Release
+├── CHANGELOG.md
 ├── build_exe.bat
 ├── deploy.bat / deploy.ps1
 └── requirements.txt

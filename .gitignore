@@ -44,5 +44,9 @@ desktop.ini
 *.bak
 *_backup_local*
 
+# SonarQube local
+.scannerwork/
+.sonar/
+
 # Local concept exports (keep SVG + official PNG/ICO)
 assets/logo-mark-concept.png

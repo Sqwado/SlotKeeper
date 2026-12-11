@@ -2,6 +2,28 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.22 — 2026-12-11
+
+### Summary
+
+> - La proposition de mise à jour au démarrage n’est plus avalée par le sync / les conflits.
+
+### Fixed
+
+#### Updates
+- Vérif MAJ auto relancée si un modal ou une sync bloque au démarrage
+- Flush de la MAJ en attente après refresh, sync et dialogues de conflit
+
+### Changed
+
+#### Quality
+- Complexité cognitive Sonar réduite (`catalog_service`, `config_manager`, `workers`, `game_icons`)
+- Analyse SonarQube **locale** (Docker) documentée ; gate avant commit / deploy
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.21, ou installez `SlotKeeper_setup.exe` 1.0.22
+
 ## 1.0.21 — 2026-12-11
 
 ### Summary

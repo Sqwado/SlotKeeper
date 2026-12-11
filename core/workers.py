@@ -58,6 +58,63 @@ class TestConnectionWorker(QThread):
             self.finished_error.emit(str(exc))
 
 
+def _collect_local_save_state(
+    installed: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, list[dict[str, Any]]]]:
+    """Métadonnées locales + chemins les plus récents avant ouverture SFTP."""
+    from core.sync_engine import (
+        collect_local_metadata,
+        collect_local_variants,
+        pick_newest_local_save,
+    )
+
+    local_metas: dict[str, Any] = {}
+    newest_paths: dict[str, str] = {}
+    local_variants_map: dict[str, list[dict[str, Any]]] = {}
+    for game_id, local_info in installed.items():
+        paths = ConfigManager.game_all_save_paths(local_info)
+        local_variants_map[game_id] = collect_local_variants(paths)
+        newest_path, newest_meta = pick_newest_local_save(paths)
+        if newest_path is None:
+            primary = str(local_info.get("local_save_path") or "")
+            newest_path = primary
+            newest_meta = collect_local_metadata(primary) if primary else newest_meta
+        local_metas[game_id] = newest_meta
+        newest_paths[game_id] = newest_path
+    return local_metas, newest_paths, local_variants_map
+
+
+def _compare_installed_games(
+    *,
+    sync: SyncEngine,
+    installed: dict[str, Any],
+    username: str,
+    newest_paths: dict[str, str],
+    local_metas: dict[str, Any],
+    local_variants_map: dict[str, list[dict[str, Any]]],
+    progress: Any,
+) -> dict[str, dict[str, Any]]:
+    comparisons: dict[str, dict[str, Any]] = {}
+    for game_id, local_info in installed.items():
+        progress.emit(f"Comparaison : {game_id}")
+        try:
+            comparison = sync.compare(
+                game_id=game_id,
+                local_save_path=newest_paths.get(
+                    game_id, local_info["local_save_path"]
+                ),
+                username=username,
+                local_meta=local_metas.get(game_id),
+            )
+            payload = SyncEngine.comparison_to_dict(comparison)
+            payload["local_variants"] = local_variants_map.get(game_id) or []
+            comparisons[game_id] = payload
+        except Exception as exc:  # noqa: BLE001
+            comparisons[game_id] = _comparison_error_payload(game_id, exc)
+            progress.emit(f"Erreur {game_id} : {exc}")
+    return comparisons
+
+
 class ConnectAndRefreshWorker(QThread):
     """Connecte, charge le catalogue et compare les jeux installés."""
 
@@ -70,8 +127,6 @@ class ConnectAndRefreshWorker(QThread):
         self.config = config
 
     def run(self) -> None:
-        from core.sync_engine import collect_local_metadata
-
         sftp = SftpService()
         try:
             username = self.config.active_user
@@ -79,25 +134,11 @@ class ConnectAndRefreshWorker(QThread):
                 raise ValueError("Aucun profil utilisateur actif.")
 
             # Prépare le local AVANT d'ouvrir SFTP (pas de session idle pendant rglob)
-            # Parmi primary + miroirs, on compare la save locale la plus récente.
-            from core.sync_engine import collect_local_variants, pick_newest_local_save
-
             installed = self.config.get_installed_games(username)
             self.progress.emit("Analyse locale…")
-            local_metas: dict[str, Any] = {}
-            newest_paths: dict[str, str] = {}
-            local_variants_map: dict[str, list[dict[str, Any]]] = {}
-            for game_id, local_info in installed.items():
-                paths = ConfigManager.game_all_save_paths(local_info)
-                variants = collect_local_variants(paths)
-                local_variants_map[game_id] = variants
-                newest_path, newest_meta = pick_newest_local_save(paths)
-                if newest_path is None:
-                    primary = str(local_info.get("local_save_path") or "")
-                    newest_path = primary
-                    newest_meta = collect_local_metadata(primary) if primary else newest_meta
-                local_metas[game_id] = newest_meta
-                newest_paths[game_id] = newest_path
+            local_metas, newest_paths, local_variants_map = _collect_local_save_state(
+                installed
+            )
 
             info = connection_info_from_config(self.config)
             self.progress.emit("Connexion SFTP…")
@@ -115,25 +156,15 @@ class ConnectAndRefreshWorker(QThread):
             remote_users = catalog_svc.list_remote_users()
 
             sync = SyncEngine(sftp)
-            comparisons: dict[str, dict[str, Any]] = {}
-
-            for game_id, local_info in installed.items():
-                self.progress.emit(f"Comparaison : {game_id}")
-                try:
-                    comparison = sync.compare(
-                        game_id=game_id,
-                        local_save_path=newest_paths.get(
-                            game_id, local_info["local_save_path"]
-                        ),
-                        username=username,
-                        local_meta=local_metas.get(game_id),
-                    )
-                    payload = SyncEngine.comparison_to_dict(comparison)
-                    payload["local_variants"] = local_variants_map.get(game_id) or []
-                    comparisons[game_id] = payload
-                except Exception as exc:  # noqa: BLE001
-                    comparisons[game_id] = _comparison_error_payload(game_id, exc)
-                    self.progress.emit(f"Erreur {game_id} : {exc}")
+            comparisons = _compare_installed_games(
+                sync=sync,
+                installed=installed,
+                username=username,
+                newest_paths=newest_paths,
+                local_metas=local_metas,
+                local_variants_map=local_variants_map,
+                progress=self.progress,
+            )
 
             installed_saves: list[str] = []
             for local_info in installed.values():
@@ -147,13 +178,14 @@ class ConnectAndRefreshWorker(QThread):
             for game_id, info in unlinked.items():
                 info["has_cloud_save"] = sync.cloud_save_exists(username, game_id)
 
-            payload = {
-                "catalog": catalog,
-                "remote_users": remote_users,
-                "comparisons": comparisons,
-                "unlinked": unlinked,
-            }
-            self.finished_ok.emit(payload)
+            self.finished_ok.emit(
+                {
+                    "catalog": catalog,
+                    "remote_users": remote_users,
+                    "comparisons": comparisons,
+                    "unlinked": unlinked,
+                }
+            )
         except Exception as exc:  # noqa: BLE001
             self.finished_error.emit(str(exc))
         finally:
