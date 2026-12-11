@@ -60,6 +60,15 @@ STATUS_STYLES = {
     "syncing": "statusRunning",
 }
 
+_UPDATE_DIALOG_TITLE = "Mises à jour"
+_CONFLICT_RESULTS = frozenset(
+    {
+        CompareResult.DIFFERENT.value,
+        CompareResult.LOCAL_ONLY.value,
+        CompareResult.CLOUD_ONLY.value,
+    }
+)
+
 
 def build_app_icon() -> QIcon:
     """Charge le logo SlotKeeper (ICO/PNG), fallback vectoriel simple."""
@@ -361,7 +370,7 @@ class MainWindow(QMainWindow):
             if manual:
                 QMessageBox.information(
                     self,
-                    "Mises à jour",
+                    _UPDATE_DIALOG_TITLE,
                     "Le dépôt GitHub n'est pas configuré dans cette build.\n"
                     "Les releases CI injectent automatiquement owner/repo.",
                 )
@@ -427,17 +436,17 @@ class MainWindow(QMainWindow):
     def _busy_workers(self) -> bool:
         if self._syncing_games:
             return True
-        for worker in list(self._workers):
+        for worker in self._workers:
             if getattr(worker, "isRunning", lambda: False)():
                 return True
         return False
 
     def _wait_workers(self, timeout_ms: int = 8000) -> None:
-        for worker in list(self._workers):
+        for worker in self._workers:
             try:
                 if worker.isRunning():
                     worker.wait(timeout_ms)
-            except Exception:  # noqa: BLE001
+            except RuntimeError:
                 pass
 
     def _apply_prepared_update(self, script) -> None:
@@ -464,14 +473,14 @@ class MainWindow(QMainWindow):
         if manual:
             QMessageBox.information(
                 self,
-                "Mises à jour",
+                _UPDATE_DIALOG_TITLE,
                 f"SlotKeeper est à jour.\nVersion actuelle : {APP_VERSION}\nDernière release : {latest}",
             )
 
     def _on_update_check_failed(self, error: str, manual: bool = False) -> None:
         self.statusBar().showMessage("Vérification des mises à jour impossible")
         if manual:
-            QMessageBox.warning(self, "Mises à jour", error)
+            QMessageBox.warning(self, _UPDATE_DIALOG_TITLE, error)
 
     # ------------------------------------------------------------------ Helpers
 
@@ -582,16 +591,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
 
     def _prompt_conflicts_for_all(self) -> None:
-        for game_id, comparison in list(self.comparisons.items()):
+        for game_id, comparison in self.comparisons.items():
             if game_id in self.running_games:
                 continue
-            result = comparison.get("result")
-            if result == CompareResult.DIFFERENT.value:
-                self._resolve_conflict(game_id, comparison)
-            elif result == CompareResult.LOCAL_ONLY.value:
-                # Proposer upload
-                self._resolve_conflict(game_id, comparison)
-            elif result == CompareResult.CLOUD_ONLY.value:
+            if comparison.get("result") in _CONFLICT_RESULTS:
                 self._resolve_conflict(game_id, comparison)
 
     # ------------------------------------------------------------------ Render

@@ -35,7 +35,7 @@ def _configure_qt_plugin_path() -> None:
                     pyside_root / "Qt" / "plugins",
                 ]
             )
-        except Exception:
+        except ImportError:
             pass
 
     for plugins in candidates:
@@ -46,7 +46,6 @@ def _configure_qt_plugin_path() -> None:
             return
 
 
-# Garantit que le package est importable que l'on lance depuis n'importe où
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -82,7 +81,6 @@ def _lock_file_path() -> Path:
 
 
 def _notify_existing_instance() -> bool:
-    """Si une instance tourne déjà, lui demande d'afficher la fenêtre."""
     socket = QLocalSocket()
     socket.connectToServer(SINGLE_INSTANCE_KEY)
     if socket.waitForConnected(300):
@@ -94,6 +92,39 @@ def _notify_existing_instance() -> bool:
     return False
 
 
+def _acquire_instance_lock() -> QLockFile | None:
+    """Retourne le lock tenu, ou None si une autre instance tourne déjà."""
+    if _notify_existing_instance():
+        return None
+    lock = QLockFile(str(_lock_file_path()))
+    lock.setStaleLockTime(30_000)
+    if lock.tryLock(100):
+        return lock
+    lock.removeStaleLockFile()
+    if lock.tryLock(100):
+        return lock
+    if _notify_existing_instance():
+        return None
+    QMessageBox.warning(None, "SlotKeeper", "SlotKeeper est déjà en cours d'exécution.")
+    return None
+
+
+def _setup_ipc(server: QLocalServer, window: MainWindow) -> None:
+    def _on_ipc_connection() -> None:
+        client = server.nextPendingConnection()
+        if client is None:
+            return
+
+        def _read() -> None:
+            _ = client.readAll()
+            window._show_from_tray()  # noqa: SLF001
+            client.disconnectFromServer()
+
+        client.readyRead.connect(_read)
+
+    server.newConnection.connect(_on_ipc_connection)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
@@ -103,31 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(build_app_icon())
 
-    lock = QLockFile(str(_lock_file_path()))
-    lock.setStaleLockTime(30_000)
-    if not lock.tryLock(100):
-        if _notify_existing_instance():
-            return 0
-        # Lock fantôme éventuel
-        lock.removeStaleLockFile()
-        if not lock.tryLock(100):
-            if _notify_existing_instance():
-                return 0
-            QMessageBox.warning(
-                None,
-                "SlotKeeper",
-                "SlotKeeper est déjà en cours d'exécution.",
-            )
-            return 0
-
-    if _notify_existing_instance():
+    lock = _acquire_instance_lock()
+    if lock is None:
         return 0
 
     server = QLocalServer()
     QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
-    if not server.listen(SINGLE_INSTANCE_KEY):
-        # Continuer quand même : le QLockFile reste la garde principale
-        pass
+    server.listen(SINGLE_INSTANCE_KEY)
 
     config = ConfigManager()
     set_language(str(config.app_settings.get("language", "system")))
@@ -149,29 +162,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         app.styleHints().colorSchemeChanged.connect(_on_system_color_scheme_changed)
-    except Exception:
+    except RuntimeError:
         pass
 
-    def _on_ipc_connection() -> None:
-        client = server.nextPendingConnection()
-        if client is None:
-            return
-
-        def _read() -> None:
-            _ = client.readAll()
-            window._show_from_tray()  # noqa: SLF001
-            client.disconnectFromServer()
-
-        client.readyRead.connect(_read)
-
-    server.newConnection.connect(_on_ipc_connection)
+    _setup_ipc(server, window)
 
     if first_run:
-        QMessageBox.information(
-            window,
-            tr("welcome.title"),
-            tr("welcome.body"),
-        )
+        QMessageBox.information(window, tr("welcome.title"), tr("welcome.body"))
         window._open_settings()  # noqa: SLF001
 
     code = app.exec()

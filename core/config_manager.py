@@ -141,38 +141,42 @@ class ConfigManager:
         self.load()
 
     def load(self) -> dict[str, Any]:
-        if self.path.exists():
-            try:
-                with self.path.open("r", encoding="utf-8") as handle:
-                    loaded = json.load(handle)
-                self.data = self._merge_defaults(loaded)
-            except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
-                logger.error("Config corrompue (%s) — restauration", exc)
-                backup = self.path.with_suffix(".json.bak")
-                try:
-                    if self.path.exists():
-                        self.path.replace(backup)
-                except OSError:
-                    pass
-                if backup.exists():
-                    try:
-                        with backup.open("r", encoding="utf-8") as handle:
-                            loaded = json.load(handle)
-                        self.data = self._merge_defaults(loaded)
-                        self.save()
-                        return self.data
-                    except Exception:  # noqa: BLE001
-                        pass
-                self.data = deepcopy(DEFAULT_CONFIG)
-                if not self.data["machine_name"]:
-                    self.data["machine_name"] = socket.gethostname()
-                self.save()
-        else:
-            self.data = deepcopy(DEFAULT_CONFIG)
-            if not self.data["machine_name"]:
-                self.data["machine_name"] = socket.gethostname()
+        if not self.path.exists():
+            return self._reset_default_config(save=True)
+        try:
+            with self.path.open("r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            self.data = self._merge_defaults(loaded)
+            return self.data
+        except (json.JSONDecodeError, OSError, TypeError) as exc:
+            logger.exception("Config corrompue (%s) — restauration", exc)
+            return self._restore_from_backup_or_default()
+
+    def _reset_default_config(self, *, save: bool) -> dict[str, Any]:
+        self.data = deepcopy(DEFAULT_CONFIG)
+        if not self.data["machine_name"]:
+            self.data["machine_name"] = socket.gethostname()
+        if save:
             self.save()
         return self.data
+
+    def _restore_from_backup_or_default(self) -> dict[str, Any]:
+        backup = self.path.with_suffix(".json.bak")
+        try:
+            if self.path.exists():
+                self.path.replace(backup)
+        except OSError:
+            pass
+        if backup.exists():
+            try:
+                with backup.open("r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                self.data = self._merge_defaults(loaded)
+                self.save()
+                return self.data
+            except (json.JSONDecodeError, OSError, TypeError):
+                pass
+        return self._reset_default_config(save=True)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -125,11 +125,10 @@ class ConflictDialog(QDialog):
             empty.setObjectName("mutedLabel")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(empty)
-            return frame
-
-        layout.addWidget(QLabel(f"Date : {mtime}"))
-        layout.addWidget(QLabel(f"Taille : {size}"))
-        layout.addWidget(QLabel(f"Fichiers : {files}"))
+        else:
+            layout.addWidget(QLabel(f"Date : {mtime}"))
+            layout.addWidget(QLabel(f"Taille : {size}"))
+            layout.addWidget(QLabel(f"Fichiers : {files}"))
         return frame
 
     def _choose_local(self) -> None:

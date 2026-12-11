@@ -121,34 +121,9 @@ class CatalogService:
         return expand_env_path(template_path)
 
     @staticmethod
-    def resolve_save_candidates(template_path: str) -> dict[str, Any]:
-        """Résout intelligemment un save_template_path sur le PC local.
-
-        Retourne :
-          - expanded: chemin développé
-          - exists: bool
-          - candidates: liste de chemins alternatifs (IDs de profil)
-          - missing_parents: True si l'arborescence n'existe pas
-        """
-        expanded = expand_env_path(template_path)
-        path = Path(expanded)
-        result: dict[str, Any] = {
-            "expanded": str(path),
-            "exists": path.exists(),
-            "candidates": [],
-            "missing_parents": False,
-            "suggested": str(path),
-        }
-
-        if path.exists():
-            result["candidates"] = [str(path)]
-            result["suggested"] = str(path)
-            return result
-
-        # Cherche un segment type ID hexadécimal (profil jeu)
+    def _hex_profile_alternatives(path: Path) -> list[str]:
         parts = list(path.parts)
         id_indexes = [i for i, part in enumerate(parts) if HEX_ID_RE.match(part)]
-
         alternatives: list[str] = []
         for idx in id_indexes:
             parent = Path(*parts[:idx]) if idx > 0 else Path(parts[0])
@@ -156,15 +131,11 @@ class CatalogService:
                 continue
             suffix = Path(*parts[idx + 1 :]) if idx + 1 < len(parts) else Path()
             for child in parent.iterdir():
-                if not child.is_dir():
-                    continue
-                if not HEX_ID_RE.match(child.name):
+                if not child.is_dir() or not HEX_ID_RE.match(child.name):
                     continue
                 candidate = child / suffix if str(suffix) else child
                 if candidate.exists():
                     alternatives.append(str(candidate))
-
-        # Dédupliquer en préservant l'ordre
         seen: set[str] = set()
         unique: list[str] = []
         for item in alternatives:
@@ -172,27 +143,43 @@ class CatalogService:
             if key not in seen:
                 seen.add(key)
                 unique.append(item)
+        return unique
 
+    @staticmethod
+    def _fallback_missing_path(path: Path, result: dict[str, Any]) -> dict[str, Any]:
+        parent = path.parent
+        result["missing_parents"] = not path.exists()
+        result["suggested"] = str(path)
+        if parent.exists() or any(
+            Path(expand_env_path(f"%{var}%")).exists()
+            for var in ("LOCALAPPDATA", "APPDATA", "USERPROFILE")
+        ):
+            result["candidates"] = [str(path)]
+        return result
+
+    @staticmethod
+    def resolve_save_candidates(template_path: str) -> dict[str, Any]:
+        """Résout intelligemment un save_template_path sur le PC local."""
+        path = Path(expand_env_path(template_path))
+        result: dict[str, Any] = {
+            "expanded": str(path),
+            "exists": path.exists(),
+            "candidates": [],
+            "missing_parents": False,
+            "suggested": str(path),
+        }
+        if path.exists():
+            result["candidates"] = [str(path)]
+            result["suggested"] = str(path)
+            return result
+
+        unique = CatalogService._hex_profile_alternatives(path)
         result["candidates"] = unique
         if unique:
             result["suggested"] = unique[0]
             result["exists"] = True
-        else:
-            # Vérifier si un parent existe pour proposer la création
-            parent = path.parent
-            walked = path
-            while not walked.exists() and walked != walked.parent:
-                walked = walked.parent
-            result["missing_parents"] = not path.exists()
-            result["suggested"] = str(path)
-            # Garder le chemin template même s'il n'existe pas encore
-            if parent.exists() or any(
-                Path(expand_env_path(f"%{var}%")).exists()
-                for var in ("LOCALAPPDATA", "APPDATA", "USERPROFILE")
-            ):
-                result["candidates"] = [str(path)]
-
-        return result
+            return result
+        return CatalogService._fallback_missing_path(path, result)
 
     @staticmethod
     def create_local_save_path(target: str, is_single_file: bool) -> str:

@@ -20,7 +20,7 @@ def patch_github_repo(repo: str) -> None:
     """Fige owner/repo dans version.py pour l'auto-update du binaire."""
     text = VERSION_FILE.read_text(encoding="utf-8")
     text, n = re.subn(
-        r"^_DEFAULT_GITHUB_REPO\s*=\s*.*$",
+        r"^_DEFAULT_GITHUB_REPO\s*=\s*[^\n]*$",
         f'_DEFAULT_GITHUB_REPO = "{repo}"',
         text,
         count=1,
@@ -29,7 +29,7 @@ def patch_github_repo(repo: str) -> None:
     if n != 1:
         # Ancien format (une seule ligne GITHUB_REPO = ...)
         text, n = re.subn(
-            r"^GITHUB_REPO\s*=\s*.*$",
+            r"^GITHUB_REPO\s*=\s*[^\n]*$",
             f'_DEFAULT_GITHUB_REPO = "{repo}"\n'
             f"GITHUB_REPO = (\n"
             f'    os.environ.get("SLOTKEEPER_GITHUB_REPO", _DEFAULT_GITHUB_REPO).strip() '
@@ -56,8 +56,9 @@ def _safe_path_under_root(path: str | Path, *, allowed_root: Path | None = None)
 def _sha256(path: Path) -> str:
     import hashlib
 
+    safe = _safe_path_under_root(path)
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with safe.open("rb") as handle:
         while True:
             chunk = handle.read(1024 * 256)
             if not chunk:
@@ -127,8 +128,12 @@ def main() -> int:
     if not args.json_only:
         touched = bump_all(version)
         patch_github_repo(repo)
-    installer = Path(args.installer) if args.installer.strip() else None
-    portable = Path(args.portable) if args.portable.strip() else None
+    installer = (
+        _safe_path_under_root(args.installer) if args.installer.strip() else None
+    )
+    portable = (
+        _safe_path_under_root(args.portable) if args.portable.strip() else None
+    )
     write_update_json(
         version=version,
         repo=repo,

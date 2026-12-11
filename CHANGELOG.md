@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.12 — 2026-12-11
+
+### Summary
+
+> - Correctif auto-update : plus de blocage sur une fenêtre noire `find "PID"` (attente stdin infinie).
+
+### Fixed
+
+#### Updates
+- Attente de fermeture via PowerShell (plus de `tasklist | find`)
+- Retrait de `DETACHED_PROCESS` qui cassait les pipes du helper `.cmd`
+
+### Install
+
+1. Si une fenêtre noire `find "…"` reste ouverte : fermez-la, SlotKeeper 1.0.11 est déjà installable via le setup
+2. Passez en 1.0.12 pour les prochaines MAJ in-app
+
 ## 1.0.11 — 2026-12-11
 
 ### Summary

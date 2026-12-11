@@ -21,16 +21,6 @@ def main() -> int:
     if "fr" not in langs:
         raise SystemExit("ui/locales/fr.json manquant")
 
-    lines = [
-        '"""Traduction embarquée — généré par scripts/sync_locale_bundle.py. Ne pas éditer."""',
-        "",
-        "from __future__ import annotations",
-        "",
-        "BUNDLE: dict[str, dict[str, str]] = ",
-        json.dumps(langs, ensure_ascii=False, indent=2, sort_keys=True),
-        "",
-    ]
-    # json.dumps already produced the dict; fix assignment formatting
     text = (
         '"""Traduction embarquée — généré par scripts/sync_locale_bundle.py. Ne pas éditer."""\n'
         "\n"

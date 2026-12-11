@@ -81,7 +81,7 @@ Sortie : `dist\SlotKeeper.exe`
 2. Compiler :
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.11 installer\SlotKeeper.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.12 installer\SlotKeeper.iss
 ```
 
 Sortie : `dist\SlotKeeper_setup.exe`

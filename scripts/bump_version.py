@@ -36,7 +36,7 @@ def _write(path: Path, text: str) -> None:
 def bump_version_py(version: str) -> None:
     text = VERSION_PY.read_text(encoding="utf-8")
     text, n = re.subn(
-        r'APP_VERSION\s*=\s*["\'].*?["\']',
+        r'APP_VERSION\s*=\s*["\'][^"\']*["\']',
         f'APP_VERSION = "{version}"',
         text,
         count=1,

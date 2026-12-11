@@ -242,10 +242,10 @@ class SftpService:
             if self.exists(remote_path):
                 self.remove_path(remote_path)
             sftp.rename(tmp, remote_path)
-        except Exception:
+        except OSError:
             try:
                 self.remove_path(tmp)
-            except Exception:  # noqa: BLE001
+            except OSError:
                 pass
             raise
 
@@ -298,6 +298,24 @@ class SftpService:
         walk(remote_path, "")
         return entries
 
+    def _latest_mtime(self, remote_path: str) -> float:
+        sftp = self._require()
+        latest = 0.0
+
+        def walk(path: str) -> None:
+            nonlocal latest
+            for entry in sftp.listdir_attr(path):
+                child = f"{path.rstrip('/')}/{entry.filename}"
+                if stat.S_ISDIR(entry.st_mode):
+                    walk(child)
+                else:
+                    mtime = float(entry.st_mtime or 0)
+                    if mtime > latest:
+                        latest = mtime
+
+        walk(remote_path)
+        return latest
+
     def collect_metadata(self, remote_path: str) -> PathMetadata:
         meta = PathMetadata(path=remote_path)
         if not self.exists(remote_path):
@@ -316,31 +334,10 @@ class SftpService:
             meta.content_sig = content_signature([(name, meta.total_size)])
             return meta
 
-        latest = 0.0
-        count = 0
-        size = 0
-        file_entries: list[tuple[str, int]] = []
-
-        def walk(path: str, prefix: str) -> None:
-            nonlocal latest, count, size
-            for entry in sftp.listdir_attr(path):
-                child = f"{path.rstrip('/')}/{entry.filename}"
-                rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
-                if stat.S_ISDIR(entry.st_mode):
-                    walk(child, rel)
-                else:
-                    count += 1
-                    sz = int(entry.st_size or 0)
-                    size += sz
-                    mtime = float(entry.st_mtime or 0)
-                    if mtime > latest:
-                        latest = mtime
-                    file_entries.append((rel, sz))
-
-        walk(remote_path, "")
-        meta.file_count = count
-        meta.total_size = size
-        meta.latest_mtime = latest
+        file_entries = self.list_file_entries(remote_path)
+        meta.file_count = len(file_entries)
+        meta.total_size = sum(size for _, size in file_entries)
+        meta.latest_mtime = self._latest_mtime(remote_path)
         meta.content_sig = content_signature(file_entries)
         return meta
 

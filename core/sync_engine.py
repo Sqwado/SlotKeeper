@@ -180,39 +180,62 @@ class SyncEngine:
         remote_archive = self.sftp.game_archive_path(username, game_id)
         game_dir = self.sftp.game_dir_path(username, game_id)
 
-        # Upload atomique : staging → archive ancien data/ → promote
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         remote_tmp = f"{remote_data.rstrip('/')}.tmp-{stamp}"
-
         if self.sftp.exists(remote_tmp):
             self.sftp.remove_path(remote_tmp)
 
         try:
-            if local.is_file():
-                self.sftp.ensure_remote_dir(remote_tmp)
-                remote_file = f"{remote_tmp.rstrip('/')}/{local.name}"
-                self.sftp.upload_path(str(local), remote_file, progress=progress)
-            else:
-                self.sftp.upload_path(str(local), remote_tmp, progress=progress)
-
-            if archive_existing:
-                self._archive_existing_cloud_save(
-                    game_dir=game_dir,
-                    remote_data=remote_data,
-                    remote_archive=remote_archive,
-                    max_archives=max_archives,
-                )
-            elif self.sftp.exists(remote_data):
-                self.sftp.remove_path(remote_data)
-
-            self.sftp.rename(remote_tmp, remote_data)
-        except Exception:
+            self._upload_into_tmp(local, remote_tmp, progress=progress)
+            self._promote_tmp_data(
+                remote_tmp=remote_tmp,
+                remote_data=remote_data,
+                game_dir=game_dir,
+                remote_archive=remote_archive,
+                max_archives=max_archives,
+                archive_existing=archive_existing,
+            )
+        except OSError:
             if self.sftp.exists(remote_tmp):
                 try:
                     self.sftp.remove_path(remote_tmp)
-                except Exception:  # noqa: BLE001
+                except OSError:
                     pass
             raise
+
+    def _upload_into_tmp(
+        self,
+        local: Path,
+        remote_tmp: str,
+        progress: ProgressCallback | None,
+    ) -> None:
+        if local.is_file():
+            self.sftp.ensure_remote_dir(remote_tmp)
+            remote_file = f"{remote_tmp.rstrip('/')}/{local.name}"
+            self.sftp.upload_path(str(local), remote_file, progress=progress)
+            return
+        self.sftp.upload_path(str(local), remote_tmp, progress=progress)
+
+    def _promote_tmp_data(
+        self,
+        *,
+        remote_tmp: str,
+        remote_data: str,
+        game_dir: str,
+        remote_archive: str,
+        max_archives: int,
+        archive_existing: bool,
+    ) -> None:
+        if archive_existing:
+            self._archive_existing_cloud_save(
+                game_dir=game_dir,
+                remote_data=remote_data,
+                remote_archive=remote_archive,
+                max_archives=max_archives,
+            )
+        elif self.sftp.exists(remote_data):
+            self.sftp.remove_path(remote_data)
+        self.sftp.rename(remote_tmp, remote_data)
 
     def _archive_existing_cloud_save(
         self,
@@ -252,6 +275,27 @@ class SyncEngine:
         meta = self.sftp.collect_metadata(remote_path)
         return bool(meta.exists and (meta.is_file or meta.file_count > 0))
 
+    def _accumulate_child_meta(
+        self,
+        name: str,
+        child: str,
+        *,
+        count: int,
+        size: int,
+        latest: float,
+        entries: list[tuple[str, int]],
+    ) -> tuple[int, int, float]:
+        child_meta = self.sftp.collect_metadata(child)
+        latest = max(latest, float(child_meta.latest_mtime or 0))
+        if child_meta.is_file:
+            sz = int(child_meta.total_size or 0)
+            entries.append((name, sz))
+            return count + 1, size + sz, latest
+        count += int(child_meta.file_count or 0)
+        size += int(child_meta.total_size or 0)
+        entries.extend((f"{name}/{rel}", sz) for rel, sz in self.sftp.list_file_entries(child))
+        return count, size, latest
+
     def _metadata_excluding_names(self, remote_dir: str, excluded: set[str]) -> PathMetadata:
         meta = PathMetadata(path=remote_dir)
         if not self.sftp.exists(remote_dir):
@@ -267,19 +311,9 @@ class SyncEngine:
                 continue
             any_entry = True
             child = f"{remote_dir.rstrip('/')}/{name}"
-            child_meta = self.sftp.collect_metadata(child)
-            if child_meta.is_file:
-                count += 1
-                sz = int(child_meta.total_size or 0)
-                size += sz
-                latest = max(latest, float(child_meta.latest_mtime or 0))
-                entries.append((name, sz))
-            else:
-                count += int(child_meta.file_count or 0)
-                size += int(child_meta.total_size or 0)
-                latest = max(latest, float(child_meta.latest_mtime or 0))
-                for rel, sz in self.sftp.list_file_entries(child):
-                    entries.append((f"{name}/{rel}", sz))
+            count, size, latest = self._accumulate_child_meta(
+                name, child, count=count, size=size, latest=latest, entries=entries
+            )
         if not any_entry and count == 0:
             return meta
         meta.exists = count > 0
@@ -318,6 +352,85 @@ class SyncEngine:
     def cloud_save_exists(self, username: str, game_id: str) -> bool:
         return self.resolve_remote_save_path(username, game_id) is not None
 
+    def _missing_cloud_error(self, username: str, game_id: str) -> FileNotFoundError:
+        game_dir = self.sftp.game_dir_path(username, game_id)
+        listing = "(dossier jeu absent via SFTP)"
+        if self.sftp.exists(game_dir):
+            try:
+                listing = ", ".join(self.sftp.listdir(game_dir)) or "(vide)"
+            except OSError:
+                listing = "(lecture impossible)"
+        return FileNotFoundError(
+            "Sauvegarde Cloud introuvable pour ce jeu.\n"
+            f"Remote root : {self.sftp.remote_root}\n"
+            f"Dossier jeu : {game_dir}\n"
+            f"Contenu vu via SFTP : {listing}\n"
+            "Si le dossier apparaît bien sur Z:\\ mais pas ici, le Remote root "
+            "SFTP ne pointe probablement pas vers le même emplacement que le partage."
+        )
+
+    @staticmethod
+    def _prefer_as_file(local: Path, is_single_file: bool | None) -> bool:
+        if is_single_file is not None:
+            return bool(is_single_file)
+        if local.exists():
+            return local.is_file()
+        return bool(local.suffix)
+
+    @staticmethod
+    def _clear_path(path: Path) -> None:
+        if not path.exists():
+            return
+        if path.is_file():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+
+    def _resolve_download_source(
+        self,
+        remote_data: str,
+        username: str,
+        game_id: str,
+    ) -> tuple[str, PathMetadata, bool]:
+        cloud_meta = self.sftp.collect_metadata(remote_data)
+        game_dir = self.sftp.game_dir_path(username, game_id)
+        from_game_root = remote_data.rstrip("/") == game_dir.rstrip("/")
+        if from_game_root:
+            data_path = f"{remote_data.rstrip('/')}/data"
+            if self.sftp.exists(data_path) and self._remote_has_files(data_path):
+                return data_path, self.sftp.collect_metadata(data_path), False
+        return remote_data, cloud_meta, from_game_root
+
+    def _download_to_staging(
+        self,
+        remote_data: str,
+        staging: Path,
+        *,
+        cloud_meta: PathMetadata,
+        from_game_root: bool,
+        prefer_as_file: bool,
+        progress: ProgressCallback | None,
+    ) -> None:
+        if cloud_meta.is_file:
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            self.sftp.download_path(remote_data, str(staging), progress=progress)
+            return
+        listing = [
+            name
+            for name in self.sftp.listdir(remote_data)
+            if not (from_game_root and name.lower() in _ROOT_EXCLUDED)
+        ]
+        if prefer_as_file and len(listing) == 1:
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            remote_file = f"{remote_data.rstrip('/')}/{listing[0]}"
+            self.sftp.download_path(remote_file, str(staging), progress=progress)
+            return
+        staging.mkdir(parents=True, exist_ok=True)
+        if from_game_root:
+            self._download_game_root(remote_data, str(staging), progress=progress)
+        else:
+            self.sftp.download_path(remote_data, str(staging), progress=progress)
+
     def download_cloud_to_local(
         self,
         game_id: str,
@@ -329,94 +442,33 @@ class SyncEngine:
     ) -> None:
         remote_data = self.resolve_remote_save_path(username, game_id)
         if not remote_data:
-            game_dir = self.sftp.game_dir_path(username, game_id)
-            listing = ""
-            if self.sftp.exists(game_dir):
-                try:
-                    listing = ", ".join(self.sftp.listdir(game_dir)) or "(vide)"
-                except Exception:  # noqa: BLE001
-                    listing = "(lecture impossible)"
-            else:
-                listing = "(dossier jeu absent via SFTP)"
-            raise FileNotFoundError(
-                "Sauvegarde Cloud introuvable pour ce jeu.\n"
-                f"Remote root : {self.sftp.remote_root}\n"
-                f"Dossier jeu : {game_dir}\n"
-                f"Contenu vu via SFTP : {listing}\n"
-                "Si le dossier apparaît bien sur Z:\\ mais pas ici, le Remote root "
-                "SFTP ne pointe probablement pas vers le même emplacement que le partage."
-            )
+            raise self._missing_cloud_error(username, game_id)
 
         local = Path(expand_env_path(local_save_path))
-        cloud_meta = self.sftp.collect_metadata(remote_data)
-        game_dir = self.sftp.game_dir_path(username, game_id)
-        from_game_root = remote_data.rstrip("/") == game_dir.rstrip("/")
-
-        # Mémoriser le type AVANT toute suppression (H2)
-        was_file = local.is_file() if local.exists() else None
-        if is_single_file is not None:
-            prefer_as_file = bool(is_single_file)
-        elif was_file is not None:
-            prefer_as_file = was_file
-        else:
-            prefer_as_file = bool(local.suffix)
-
+        prefer_as_file = self._prefer_as_file(local, is_single_file)
         if local.exists() and keep_local_backup:
             self._backup_local(local)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         staging = local.parent / f".slotkeeper_dl_{local.name}_{stamp}"
-        if staging.exists():
-            if staging.is_file():
-                staging.unlink()
-            else:
-                shutil.rmtree(staging)
+        self._clear_path(staging)
 
         try:
-            # Racine jeu : préférer data/ si présent
-            if from_game_root:
-                data_path = f"{remote_data.rstrip('/')}/data"
-                if self.sftp.exists(data_path) and self._remote_has_files(data_path):
-                    remote_data = data_path
-                    from_game_root = False
-                    cloud_meta = self.sftp.collect_metadata(remote_data)
-
-            if cloud_meta.is_file:
-                staging.parent.mkdir(parents=True, exist_ok=True)
-                self.sftp.download_path(remote_data, str(staging), progress=progress)
-            else:
-                listing = [
-                    name
-                    for name in self.sftp.listdir(remote_data)
-                    if not (from_game_root and name.lower() in _ROOT_EXCLUDED)
-                ]
-                if prefer_as_file and len(listing) == 1:
-                    staging.parent.mkdir(parents=True, exist_ok=True)
-                    remote_file = f"{remote_data.rstrip('/')}/{listing[0]}"
-                    self.sftp.download_path(remote_file, str(staging), progress=progress)
-                else:
-                    staging.mkdir(parents=True, exist_ok=True)
-                    if from_game_root:
-                        self._download_game_root(remote_data, str(staging), progress=progress)
-                    else:
-                        self.sftp.download_path(remote_data, str(staging), progress=progress)
-
-            # Remplacement atomique une fois le staging complet
-            if local.exists():
-                if local.is_file():
-                    local.unlink()
-                else:
-                    shutil.rmtree(local)
+            remote_data, cloud_meta, from_game_root = self._resolve_download_source(
+                remote_data, username, game_id
+            )
+            self._download_to_staging(
+                remote_data,
+                staging,
+                cloud_meta=cloud_meta,
+                from_game_root=from_game_root,
+                prefer_as_file=prefer_as_file,
+                progress=progress,
+            )
+            self._clear_path(local)
             staging.replace(local)
-        except Exception:
-            if staging.exists():
-                try:
-                    if staging.is_file():
-                        staging.unlink()
-                    else:
-                        shutil.rmtree(staging)
-                except OSError:
-                    pass
+        except (OSError, RuntimeError, FileNotFoundError):
+            self._clear_path(staging)
             raise
 
     def _download_game_root(

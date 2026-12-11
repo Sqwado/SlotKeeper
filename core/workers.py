@@ -11,6 +11,8 @@ from core.config_manager import ConfigManager
 from core.sftp_service import SftpConnectionInfo, SftpService
 from core.sync_engine import SyncDecision, SyncEngine
 
+DEFAULT_REMOTE_ROOT = "/saves"
+
 
 class TestConnectionWorker(QThread):
     finished_ok = Signal(str)
@@ -50,7 +52,7 @@ class ConnectAndRefreshWorker(QThread):
                 username=sftp_cfg["username"],
                 private_key_path=sftp_cfg.get("private_key_path", ""),
                 passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", "/saves"),
+                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
             )
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
@@ -141,7 +143,7 @@ class SyncActionWorker(QThread):
                 username=sftp_cfg["username"],
                 private_key_path=sftp_cfg.get("private_key_path", ""),
                 passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", "/saves"),
+                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
             )
             self.progress.emit(self.game_id, "Connexion…")
             sftp.connect(info)
@@ -209,7 +211,7 @@ class PublishGameWorker(QThread):
                 username=sftp_cfg["username"],
                 private_key_path=sftp_cfg.get("private_key_path", ""),
                 passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", "/saves"),
+                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
             )
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
@@ -306,7 +308,7 @@ class LinkCloudGameWorker(QThread):
                 username=sftp_cfg["username"],
                 private_key_path=sftp_cfg.get("private_key_path", ""),
                 passphrase=sftp_cfg.get("passphrase", ""),
-                remote_root=sftp_cfg.get("remote_root", "/saves"),
+                remote_root=sftp_cfg.get("remote_root", DEFAULT_REMOTE_ROOT),
             )
             self.progress.emit("Téléchargement Cloud…")
             sftp.connect(info)

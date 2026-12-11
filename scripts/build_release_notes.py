@@ -70,6 +70,37 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _append_body(parts: list[str], *, section: str | None, version: str, blurb: str) -> None:
+    if section:
+        body = re.sub(r"(?m)^###\s+Summary\s*\n+", "", section)
+        parts.append(body)
+        return
+    summary = blurb.strip() or f"Release SlotKeeper {version}."
+    parts.extend([f"> - {summary}", "", "### New", "", f"- SlotKeeper {version}"])
+
+
+def _append_extras(
+    parts: list[str],
+    *,
+    tag: str,
+    section: str | None,
+    blurb: str,
+    assets: list[Path] | None,
+    include_commits: bool,
+) -> None:
+    if blurb.strip() and section and blurb.strip() not in section:
+        parts.extend(["", "### Notes de déploiement", "", blurb.strip()])
+    if include_commits:
+        commits = _commits_since_previous(tag)
+        if commits:
+            parts.extend(["", "### Commits", ""])
+            parts.extend(f"- {msg}" for msg in commits)
+    asset_list = [p for p in (assets or []) if p.is_file()]
+    if asset_list:
+        parts.extend(["", "### Checksums (SHA-256)", "", "| Fichier | SHA-256 |", "|---|---|"])
+        parts.extend(f"| `{path.name}` | `{_sha256(path)}` |" for path in asset_list)
+
+
 def build_notes(
     version: str,
     *,
@@ -81,48 +112,16 @@ def build_notes(
     tag = f"v{version}"
     raw = CHANGELOG.read_text(encoding="utf-8") if CHANGELOG.exists() else ""
     section = _extract_section(raw, version)
-
     parts: list[str] = [f"## SlotKeeper `{tag}`", ""]
-
-    if section:
-        # Réécrit les titres ### Summary -> blockquote déjà dans le changelog
-        body = section
-        # Titre "### Summary" optionnel : on le retire, le > suffit
-        body = re.sub(r"(?m)^###\s+Summary\s*\n+", "", body)
-        parts.append(body)
-    else:
-        summary = blurb.strip() or f"Release SlotKeeper {version}."
-        parts.append(f"> - {summary}")
-        parts.append("")
-        parts.append("### New")
-        parts.append("")
-        parts.append(f"- SlotKeeper {version}")
-
-    if blurb.strip() and section and blurb.strip() not in section:
-        parts.append("")
-        parts.append("### Notes de déploiement")
-        parts.append("")
-        parts.append(blurb.strip())
-
-    if include_commits:
-        commits = _commits_since_previous(tag)
-        if commits:
-            parts.append("")
-            parts.append("### Commits")
-            parts.append("")
-            for msg in commits:
-                parts.append(f"- {msg}")
-
-    asset_list = [p for p in (assets or []) if p.is_file()]
-    if asset_list:
-        parts.append("")
-        parts.append("### Checksums (SHA-256)")
-        parts.append("")
-        parts.append("| Fichier | SHA-256 |")
-        parts.append("|---|---|")
-        for path in asset_list:
-            parts.append(f"| `{path.name}` | `{_sha256(path)}` |")
-
+    _append_body(parts, section=section, version=version, blurb=blurb)
+    _append_extras(
+        parts,
+        tag=tag,
+        section=section,
+        blurb=blurb,
+        assets=assets,
+        include_commits=include_commits,
+    )
     parts.append("")
     return "\n".join(parts).rstrip() + "\n"
 
