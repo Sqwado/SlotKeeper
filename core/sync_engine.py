@@ -16,6 +16,14 @@ from core.sftp_service import PathMetadata, SftpService, content_signature
 _ROOT_EXCLUDED = frozenset({"archive", "data"})
 
 
+def _is_reserved_game_root_name(name: str) -> bool:
+    """Ignore data/, archive/ et les dossiers de staging data.tmp-*."""
+    lowered = name.lower()
+    if lowered in _ROOT_EXCLUDED:
+        return True
+    return lowered.startswith("data.tmp")
+
+
 class SyncDecision(str, Enum):
     KEEP_LOCAL = "keep_local"
     TAKE_CLOUD = "take_cloud"
@@ -252,10 +260,11 @@ class SyncEngine:
         remote_archive = self.sftp.game_archive_path(username, game_id)
         game_dir = self.sftp.game_dir_path(username, game_id)
 
+        # Orphelins data.tmp-* > 2h (crash) — ne touche pas un upload concurrent récent
+        self._cleanup_stale_remote_staging(game_dir)
+
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         remote_tmp = f"{remote_data.rstrip('/')}.tmp-{stamp}"
-        if self.sftp.exists(remote_tmp):
-            self.sftp.remove_path(remote_tmp)
 
         try:
             self._upload_into_tmp(local, remote_tmp, progress=progress)
@@ -267,13 +276,38 @@ class SyncEngine:
                 max_archives=max_archives,
                 archive_existing=archive_existing,
             )
-        except OSError:
+        except Exception:
             if self.sftp.exists(remote_tmp):
                 try:
                     self.sftp.remove_path(remote_tmp)
                 except OSError:
                     pass
             raise
+
+    def _cleanup_stale_remote_staging(
+        self,
+        game_dir: str,
+        max_age_seconds: int = 7200,
+    ) -> None:
+        """Supprime les data.tmp-* dont le stamp dépasse max_age (défaut 2h)."""
+        if not self.sftp.exists(game_dir):
+            return
+        now = datetime.now()
+        prefix = "data.tmp-"
+        for name in self.sftp.listdir(game_dir):
+            if not name.lower().startswith(prefix):
+                continue
+            stamp_raw = name[len(prefix) :]
+            try:
+                created = datetime.strptime(stamp_raw, "%Y-%m-%d_%H-%M-%S_%f")
+            except ValueError:
+                continue
+            if (now - created).total_seconds() < max_age_seconds:
+                continue
+            try:
+                self.sftp.remove_path(f"{game_dir.rstrip('/')}/{name}")
+            except OSError:
+                pass
 
     def _upload_into_tmp(
         self,
@@ -330,10 +364,9 @@ class SyncEngine:
 
         if not self.sftp.exists(game_dir):
             return
+        # Ne jamais toucher data.tmp-* : c'est l'upload en cours (sinon rename → Errno 2)
         root_names = [
-            n
-            for n in self.sftp.listdir(game_dir)
-            if n.lower() not in _ROOT_EXCLUDED
+            n for n in self.sftp.listdir(game_dir) if not _is_reserved_game_root_name(n)
         ]
         if not root_names:
             return
@@ -379,7 +412,7 @@ class SyncEngine:
         entries: list[tuple[str, int]] = []
         any_entry = False
         for name in self.sftp.listdir(remote_dir):
-            if name.lower() in excluded_l:
+            if name.lower() in excluded_l or _is_reserved_game_root_name(name):
                 continue
             any_entry = True
             child = f"{remote_dir.rstrip('/')}/{name}"
@@ -498,7 +531,7 @@ class SyncEngine:
         listing = [
             name
             for name in self.sftp.listdir(remote_data)
-            if not (from_game_root and name.lower() in _ROOT_EXCLUDED)
+            if not (from_game_root and _is_reserved_game_root_name(name))
         ]
         if prefer_as_file and len(listing) == 1:
             staging.parent.mkdir(parents=True, exist_ok=True)
@@ -648,7 +681,11 @@ class SyncEngine:
 
     def _game_root_download_plan(self, remote_game_dir: str) -> tuple[str | None, list[str]]:
         """Retourne (chemin data rempli | None, noms enfants à télécharger)."""
-        names = [n for n in self.sftp.listdir(remote_game_dir) if n.lower() != "archive"]
+        names = [
+            n
+            for n in self.sftp.listdir(remote_game_dir)
+            if not _is_reserved_game_root_name(n) or n.lower() == "data"
+        ]
         if not any(n.lower() == "data" for n in names):
             return None, names
         data_path = f"{remote_game_dir.rstrip('/')}/data"
@@ -662,7 +699,7 @@ class SyncEngine:
         local_path: str,
         progress: ProgressCallback | None = None,
     ) -> None:
-        """Télécharge la racine d'un jeu en ignorant archive/ (et data/ vide)."""
+        """Télécharge la racine d'un jeu en ignorant archive/, staging et data/ vide."""
         local = Path(local_path)
         local.mkdir(parents=True, exist_ok=True)
         data_path, names = self._game_root_download_plan(remote_game_dir)

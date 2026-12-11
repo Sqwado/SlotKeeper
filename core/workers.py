@@ -362,6 +362,7 @@ class PublishGameWorker(QThread):
 
             if self.upload_now:
                 self.progress.emit("Upload de la sauvegarde…")
+                sftp.ensure_remote_dir(sftp.game_dir_path(username, self.game_id))
                 sync = SyncEngine(sftp)
                 sync.upload_local_to_cloud(
                     game_id=self.game_id,
@@ -383,7 +384,7 @@ class PublishGameWorker(QThread):
 
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001
-            self.finished_error.emit(str(exc))
+            self.finished_error.emit(f"{type(exc).__name__}: {exc}")
         finally:
             sftp.disconnect()
 

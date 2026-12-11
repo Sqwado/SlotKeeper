@@ -17,6 +17,18 @@ from core.config_manager import APP_NAME, expand_env_path
 ProgressCallback = Callable[[str, int, int], None]
 
 
+def _is_enoent(exc: BaseException) -> bool:
+    """Paramiko lève souvent OSError(errno=2), pas FileNotFoundError."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "errno", None) == 2:
+            return True
+        msg = str(exc).lower()
+        return "no such file" in msg or "not found" in msg
+    return False
+
+
 def content_signature(entries: list[tuple[str, int]]) -> str:
     """Empreinte stable : chemins relatifs + tailles (détecte saves taille fixe)."""
     if not entries:
@@ -213,14 +225,8 @@ class SftpService:
         try:
             sftp.stat(remote_path)
             return True
-        except FileNotFoundError:
-            return False
         except OSError as exc:
-            # ENOENT / equivalents only — le reste (permission, réseau) remonte
-            errno = getattr(exc, "errno", None)
-            if errno in (2, None) and "No such file" in str(exc):
-                return False
-            if errno == 2:
+            if _is_enoent(exc):
                 return False
             raise
 
@@ -234,12 +240,20 @@ class SftpService:
                 current = f"{current}/{part}" if current else part
             try:
                 sftp.stat(current)
-            except FileNotFoundError:
-                sftp.mkdir(current)
+            except OSError as exc:
+                if not _is_enoent(exc):
+                    raise
+                try:
+                    sftp.mkdir(current)
+                except OSError as mkdir_exc:
+                    try:
+                        sftp.stat(current)
+                    except OSError:
+                        raise mkdir_exc from exc
 
     def ensure_remote_dir(self, remote_path: str) -> None:
         # Ne force pas un préfixe « / » : respecte remote_root relatif / normalisé
-        normalized = remote_path.replace("\\", "/")
+        normalized = remote_path.replace("\\", "/").rstrip("/")
         absolute = normalized.startswith("/")
         parts = [p for p in normalized.strip("/").split("/") if p]
         if not parts:
@@ -255,44 +269,81 @@ class SftpService:
             return str(data)
 
     def write_text(self, remote_path: str, content: str) -> None:
+        """Écriture atomique : .tmp → bascule ; restaure .bak si le rename échoue."""
         sftp = self._require()
-        parent = str(Path(remote_path).as_posix().rsplit("/", 1)[0])
+        parent = remote_path.replace("\\", "/").rsplit("/", 1)[0]
         if parent and parent != remote_path:
             self.ensure_remote_dir(parent)
         tmp = f"{remote_path}.tmp"
+        bak = f"{remote_path}.bak"
         with sftp.open(tmp, "w") as handle:
             handle.write(content.encode("utf-8"))
         try:
+            if self.exists(bak):
+                self.remove_path(bak)
             if self.exists(remote_path):
-                self.remove_path(remote_path)
+                sftp.rename(remote_path, bak)
             sftp.rename(tmp, remote_path)
+            if self.exists(bak):
+                try:
+                    self.remove_path(bak)
+                except OSError:
+                    pass
         except OSError:
-            try:
-                self.remove_path(tmp)
-            except OSError:
-                pass
+            if not self.exists(remote_path):
+                if self.exists(bak):
+                    try:
+                        sftp.rename(bak, remote_path)
+                    except OSError:
+                        pass
+                elif self.exists(tmp):
+                    try:
+                        sftp.rename(tmp, remote_path)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    self.remove_path(tmp)
+                except OSError:
+                    pass
             raise
 
     def listdir(self, remote_path: str) -> list[str]:
         sftp = self._require()
-        if not self.exists(remote_path):
-            return []
-        return sftp.listdir(remote_path)
+        try:
+            return sftp.listdir(remote_path)
+        except OSError as exc:
+            if _is_enoent(exc):
+                return []
+            raise
 
     def remove_path(self, remote_path: str) -> None:
         sftp = self._require()
-        if not self.exists(remote_path):
-            return
-        attrs = sftp.stat(remote_path)
+        try:
+            attrs = sftp.stat(remote_path)
+        except OSError as exc:
+            if _is_enoent(exc):
+                return
+            raise
         if stat.S_ISDIR(attrs.st_mode):
-            for name in sftp.listdir(remote_path):
+            for name in self.listdir(remote_path):
                 self.remove_path(f"{remote_path.rstrip('/')}/{name}")
-            sftp.rmdir(remote_path)
+            try:
+                sftp.rmdir(remote_path)
+            except OSError as exc:
+                if not _is_enoent(exc):
+                    raise
         else:
-            sftp.remove(remote_path)
+            try:
+                sftp.remove(remote_path)
+            except OSError as exc:
+                if not _is_enoent(exc):
+                    raise
 
     def rename(self, src: str, dst: str) -> None:
         sftp = self._require()
+        if not self.exists(src):
+            raise FileNotFoundError(f"Rename source introuvable : {src}")
         parent = dst.rsplit("/", 1)[0]
         self.ensure_remote_dir(parent)
         if self.exists(dst):
