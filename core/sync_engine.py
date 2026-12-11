@@ -120,6 +120,41 @@ def pick_newest_local_save(
     return best_path, best_meta
 
 
+def collect_local_variants(
+    paths: list[str] | tuple[str, ...] | None,
+) -> list[dict[str, Any]]:
+    """Métadonnées par chemin local (pour choix sync si les copies divergent)."""
+    variants: list[dict[str, Any]] = []
+    for raw in paths or []:
+        path = str(raw or "").strip()
+        if not path:
+            continue
+        meta = collect_local_metadata(path)
+        variants.append(
+            {
+                "path": path,
+                "exists": meta.exists,
+                "latest_mtime": meta.latest_mtime,
+                "mtime_label": format_mtime(meta.latest_mtime),
+                "total_size": meta.total_size,
+                "size_label": format_size(meta.total_size),
+                "file_count": meta.file_count,
+                "content_sig": meta.content_sig,
+            }
+        )
+    return variants
+
+
+def locals_diverge(variants: list[dict[str, Any]] | None) -> bool:
+    """True si au moins deux copies locales existent avec des signatures différentes."""
+    sigs = {
+        str(v.get("content_sig") or "")
+        for v in (variants or [])
+        if v.get("exists") and v.get("content_sig")
+    }
+    return len(sigs) > 1
+
+
 def format_size(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} o"
@@ -653,6 +688,7 @@ class SyncEngine:
         is_single_file: bool | None = None,
         mirror_paths: list[str] | None = None,
         all_local_paths: list[str] | None = None,
+        preferred_local_path: str | None = None,
     ) -> str:
         if decision == SyncDecision.IGNORE:
             return "ignored"
@@ -662,9 +698,14 @@ class SyncEngine:
             paths = [local_save_path, *(mirror_paths or [])]
 
         if decision == SyncDecision.KEEP_LOCAL:
-            # Source = save locale la plus récente (n'importe quel launcher)
-            newest_path, newest_meta = pick_newest_local_save(paths)
-            source = newest_path if newest_meta.exists and newest_path else local_save_path
+            # Source = choix utilisateur, sinon save locale la plus récente
+            preferred = str(preferred_local_path or "").strip()
+            if preferred:
+                preferred_meta = collect_local_metadata(preferred)
+                source = preferred if preferred_meta.exists else local_save_path
+            else:
+                newest_path, newest_meta = pick_newest_local_save(paths)
+                source = newest_path if newest_meta.exists and newest_path else local_save_path
             self.upload_local_to_cloud(
                 game_id=game_id,
                 local_save_path=source,

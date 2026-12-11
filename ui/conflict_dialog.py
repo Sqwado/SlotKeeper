@@ -1,4 +1,4 @@
-"""Modale de résolution manuelle Local vs Cloud."""
+"""Modale de résolution manuelle Local vs Cloud (+ variantes locales)."""
 
 from __future__ import annotations
 
@@ -6,15 +6,19 @@ from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QRadioButton,
+    QScrollArea,
     QVBoxLayout,
+    QWidget,
 )
 
-from core.sync_engine import SyncDecision, format_mtime, format_size
+from core.sync_engine import SyncDecision, format_mtime, format_size, locals_diverge
 
 
 def _side_summary(comparison: dict[str, Any], side: str) -> dict[str, Any]:
@@ -42,17 +46,31 @@ class ConflictDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Conflit — {game_name}")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
         self.decision = SyncDecision.IGNORE
+        self.selected_local_path: str | None = None
 
         local = _side_summary(comparison, "local")
         cloud = _side_summary(comparison, "cloud")
+        variants = list(comparison.get("local_variants") or [])
+        self._divergent = locals_diverge(variants)
 
         root = QVBoxLayout(self)
         root.setSpacing(14)
         self._add_header(root, game_name)
-        self._add_panels(root, local, cloud)
-        self._add_actions(root, local["exists"], cloud["exists"])
+        if self._divergent:
+            self._add_local_variant_picker(root, variants)
+            root.addWidget(self._build_panel("Cloud", **cloud))
+        else:
+            self._add_panels(root, local, cloud)
+            # Une seule variante utile → pré-sélection
+            existing = [v for v in variants if v.get("exists")]
+            if len(existing) == 1:
+                self.selected_local_path = str(existing[0].get("path") or "") or None
+            elif local["exists"]:
+                path = str((comparison.get("local") or {}).get("path") or "")
+                self.selected_local_path = path or None
+        self._add_actions(root, local["exists"] or self._divergent, cloud["exists"])
 
     def _add_header(self, root: QVBoxLayout, game_name: str) -> None:
         title = QLabel(f"Différence détectée pour « {game_name} »")
@@ -60,14 +78,94 @@ class ConflictDialog(QDialog):
         title.setAccessibleName(title.text())
         root.addWidget(title)
 
-        hint = QLabel(
-            "Choisissez explicitement quelle version conserver. "
-            "Aucune sauvegarde ne sera écrasée sans votre action."
-        )
+        if self._divergent:
+            hint = QLabel(
+                "Plusieurs copies locales diffèrent entre elles. "
+                "Choisissez quelle version locale conserver, ou prenez le Cloud. "
+                "Les autres dossiers locaux seront alignés ensuite."
+            )
+        else:
+            hint = QLabel(
+                "Choisissez explicitement quelle version conserver. "
+                "Aucune sauvegarde ne sera écrasée sans votre action."
+            )
         hint.setObjectName("mutedLabel")
         hint.setWordWrap(True)
         hint.setAccessibleName(hint.text())
         root.addWidget(hint)
+
+    def _add_local_variant_picker(
+        self,
+        root: QVBoxLayout,
+        variants: list[dict[str, Any]],
+    ) -> None:
+        label = QLabel("Versions locales")
+        label.setStyleSheet("font-size: 14px; font-weight: 600;")
+        root.addWidget(label)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(220)
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self._local_group = QButtonGroup(self)
+        # Préféer la plus récente existante
+        best_idx = -1
+        best_mtime = -1.0
+        for i, variant in enumerate(variants):
+            if not variant.get("exists"):
+                continue
+            mtime = float(variant.get("latest_mtime") or 0)
+            if mtime >= best_mtime:
+                best_mtime = mtime
+                best_idx = i
+
+        for i, variant in enumerate(variants):
+            path = str(variant.get("path") or "")
+            if not path:
+                continue
+            frame = QFrame()
+            frame.setObjectName("metaPanel")
+            frame.setFrameShape(QFrame.Shape.NoFrame)
+            frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            row = QVBoxLayout(frame)
+            row.setContentsMargins(10, 8, 10, 8)
+            row.setSpacing(4)
+
+            radio = QRadioButton(path)
+            radio.setEnabled(bool(variant.get("exists")))
+            self._local_group.addButton(radio, i)
+            row.addWidget(radio)
+
+            if variant.get("exists"):
+                meta = QLabel(
+                    f"Date : {variant.get('mtime_label') or '—'}  ·  "
+                    f"Taille : {variant.get('size_label') or '—'}  ·  "
+                    f"Fichiers : {variant.get('file_count') or 0}"
+                )
+            else:
+                meta = QLabel("Aucune sauvegarde")
+            meta.setObjectName("mutedLabel")
+            meta.setWordWrap(True)
+            row.addWidget(meta)
+            layout.addWidget(frame)
+
+            if i == best_idx:
+                radio.setChecked(True)
+                self.selected_local_path = path
+
+        layout.addStretch(1)
+        scroll.setWidget(container)
+        root.addWidget(scroll)
+        self._local_group.idClicked.connect(self._on_local_picked)
+        self._variants = variants
+
+    def _on_local_picked(self, button_id: int) -> None:
+        if 0 <= button_id < len(self._variants):
+            self.selected_local_path = str(self._variants[button_id].get("path") or "") or None
 
     def _add_panels(
         self,
@@ -90,7 +188,11 @@ class ConflictDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
 
-        keep_local = QPushButton("Garder Local\n(Écraser le Cloud)")
+        keep_local = QPushButton(
+            "Garder la version locale\n(Écraser le Cloud + aligner)"
+            if self._divergent
+            else "Garder Local\n(Écraser le Cloud)"
+        )
         keep_local.setObjectName("successButton")
         keep_local.setAccessibleName("Garder Local")
         keep_local.setEnabled(local_exists)
@@ -147,6 +249,10 @@ class ConflictDialog(QDialog):
         return frame
 
     def _choose_local(self) -> None:
+        if self._divergent and not self.selected_local_path:
+            checked = self._local_group.checkedButton()
+            if checked is not None:
+                self.selected_local_path = checked.text().strip() or None
         self.decision = SyncDecision.KEEP_LOCAL
         self.accept()
 

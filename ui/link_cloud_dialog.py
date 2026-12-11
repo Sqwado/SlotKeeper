@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QListWidget,
     QMessageBox,
     QPushButton,
@@ -32,7 +31,7 @@ class LinkCloudDialog(QDialog):
         self.game_id = game_id
         self.game_info = game_info
         self.setWindowTitle(f"Configurer — {game_info.get('name', game_id)}")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(580)
 
         template = game_info.get("save_template_path", "")
         self.resolution = CatalogService.resolve_save_candidates(template)
@@ -53,18 +52,39 @@ class LinkCloudDialog(QDialog):
         info.setWordWrap(True)
         root.addWidget(info)
 
+        # --- Exécutables ---
+        root.addWidget(self._section_title("Exécutables"))
+        exe_hint = QLabel(
+            "Tous les .exe locaux du même jeu. La première ligne est l'exe principal."
+        )
+        exe_hint.setObjectName("mutedLabel")
+        exe_hint.setWordWrap(True)
+        root.addWidget(exe_hint)
+
+        self.exe_list = QListWidget()
+        self.exe_list.setMinimumHeight(72)
+        root.addWidget(self.exe_list)
+        exe_btns = QHBoxLayout()
+        add_exe = QPushButton("Ajouter exe…")
+        add_exe.clicked.connect(self._add_exe)
+        remove_exe = QPushButton("Retirer")
+        remove_exe.clicked.connect(lambda: self._remove_row(self.exe_list))
+        exe_btns.addWidget(add_exe)
+        exe_btns.addWidget(remove_exe)
+        exe_btns.addStretch(1)
+        root.addLayout(exe_btns)
+
+        # --- Sauvegardes ---
+        root.addWidget(self._section_title("Sauvegardes"))
+        save_hint = QLabel(
+            "Chemin principal (liste déroulante) + miroirs locaux pour les autres launchers."
+        )
+        save_hint.setObjectName("mutedLabel")
+        save_hint.setWordWrap(True)
+        root.addWidget(save_hint)
+
         form = QFormLayout()
         form.setSpacing(10)
-
-        exe_row = QHBoxLayout()
-        self.exe_edit = QLineEdit()
-        self.exe_edit.setPlaceholderText(f"Chemin local vers {game_info.get('exe_name', '*.exe')}")
-        browse_exe = QPushButton("Parcourir…")
-        browse_exe.clicked.connect(self._browse_exe)
-        exe_row.addWidget(self.exe_edit, 1)
-        exe_row.addWidget(browse_exe)
-        form.addRow("Exécutable local", exe_row)
-
         self.path_combo = QComboBox()
         self.path_combo.setEditable(True)
         candidates = self.resolution.get("candidates") or [self.resolution.get("suggested", "")]
@@ -78,24 +98,17 @@ class LinkCloudDialog(QDialog):
         browse_save = QPushButton("Parcourir…")
         browse_save.clicked.connect(self._browse_save)
         path_row.addWidget(browse_save)
-        form.addRow("Chemin de save", path_row)
-
+        form.addRow("Save principale", path_row)
         root.addLayout(form)
 
-        mirrors_hint = QLabel(
-            "Miroirs locaux (mêmes fichiers de save dans d'autres dossiers)"
-        )
-        mirrors_hint.setObjectName("mutedLabel")
-        mirrors_hint.setWordWrap(True)
-        root.addWidget(mirrors_hint)
         self.mirrors_list = QListWidget()
         self.mirrors_list.setMinimumHeight(64)
         root.addWidget(self.mirrors_list)
         mirrors_btns = QHBoxLayout()
-        add_mirror = QPushButton("Ajouter…")
+        add_mirror = QPushButton("Ajouter miroir…")
         add_mirror.clicked.connect(self._add_mirror)
         remove_mirror = QPushButton("Retirer")
-        remove_mirror.clicked.connect(self._remove_mirror)
+        remove_mirror.clicked.connect(lambda: self._remove_row(self.mirrors_list))
         mirrors_btns.addWidget(add_mirror)
         mirrors_btns.addWidget(remove_mirror)
         mirrors_btns.addStretch(1)
@@ -120,7 +133,9 @@ class LinkCloudDialog(QDialog):
         root.addWidget(self.status_label)
 
         self.create_path_check = SwitchRow(tr("link.create_path"))
-        self.create_path_check.setChecked(not Path(expand_env_path(self.path_combo.currentText())).exists())
+        self.create_path_check.setChecked(
+            not Path(expand_env_path(self.path_combo.currentText())).exists()
+        )
         root.addWidget(self.create_path_check)
 
         self.download_check = SwitchRow(tr("link.download_now"))
@@ -143,15 +158,44 @@ class LinkCloudDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-    def _browse_exe(self) -> None:
+    @staticmethod
+    def _section_title(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setStyleSheet("font-size: 14px; font-weight: 600;")
+        return label
+
+    @staticmethod
+    def _list_paths(widget: QListWidget) -> list[str]:
+        return [
+            widget.item(i).text().strip()
+            for i in range(widget.count())
+            if widget.item(i).text().strip()
+        ]
+
+    @staticmethod
+    def _remove_row(widget: QListWidget) -> None:
+        row = widget.currentRow()
+        if row >= 0:
+            widget.takeItem(row)
+
+    def _add_exe(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Sélectionner l'exécutable local",
             "",
             "Exécutables (*.exe);;Tous les fichiers (*.*)",
         )
-        if path:
-            self.exe_edit.setText(path)
+        if not path:
+            return
+        current = self._list_paths(self.exe_list)
+        if not current:
+            items = [path]
+        else:
+            primary = current[0]
+            items = [primary, *ConfigManager.normalize_extra_exes(primary, current[1:] + [path])]
+        self.exe_list.clear()
+        for item in items:
+            self.exe_list.addItem(item)
 
     def _browse_save(self) -> None:
         if self.is_single_file:
@@ -163,13 +207,6 @@ class LinkCloudDialog(QDialog):
         if path:
             self.path_combo.setCurrentText(path)
 
-    def _mirror_paths(self) -> list[str]:
-        return [
-            self.mirrors_list.item(i).text().strip()
-            for i in range(self.mirrors_list.count())
-            if self.mirrors_list.item(i).text().strip()
-        ]
-
     def _add_mirror(self) -> None:
         if self.is_single_file:
             path, _ = QFileDialog.getOpenFileName(
@@ -180,23 +217,24 @@ class LinkCloudDialog(QDialog):
         if not path:
             return
         primary = self.path_combo.currentText().strip()
-        mirrors = ConfigManager.normalize_save_mirrors(primary, self._mirror_paths() + [path])
+        mirrors = ConfigManager.normalize_save_mirrors(
+            primary, self._list_paths(self.mirrors_list) + [path]
+        )
         self.mirrors_list.clear()
         for item in mirrors:
             self.mirrors_list.addItem(item)
 
-    def _remove_mirror(self) -> None:
-        row = self.mirrors_list.currentRow()
-        if row >= 0:
-            self.mirrors_list.takeItem(row)
-
     def _validate(self) -> None:
-        exe_path = self.exe_edit.text().strip()
+        exes = self._list_paths(self.exe_list)
         save_path = self.path_combo.currentText().strip()
 
-        if not exe_path or not Path(expand_env_path(exe_path)).exists():
-            QMessageBox.warning(self, "Validation", "Sélectionnez un exécutable .exe valide.")
+        if not exes:
+            QMessageBox.warning(self, "Validation", "Ajoutez au moins un exécutable .exe.")
             return
+        for exe in exes:
+            if not Path(expand_env_path(exe)).exists():
+                QMessageBox.warning(self, "Validation", f"Exécutable introuvable :\n{exe}")
+                return
         if not save_path:
             QMessageBox.warning(self, "Validation", "Indiquez un chemin de sauvegarde.")
             return
@@ -210,7 +248,7 @@ class LinkCloudDialog(QDialog):
             )
             return
         if not self.create_path_check.isChecked():
-            for mirror in self._mirror_paths():
+            for mirror in self._list_paths(self.mirrors_list):
                 if not Path(expand_env_path(mirror)).exists():
                     QMessageBox.warning(
                         self,
@@ -223,12 +261,15 @@ class LinkCloudDialog(QDialog):
 
     def result_data(self) -> dict:
         save_path = self.path_combo.currentText().strip()
+        exes = self._list_paths(self.exe_list)
+        primary_exe = exes[0]
         return {
             "game_id": self.game_id,
-            "exe_path": self.exe_edit.text().strip(),
+            "exe_path": primary_exe,
+            "extra_exes": ConfigManager.normalize_extra_exes(primary_exe, exes[1:]),
             "local_save_path": save_path,
             "local_save_mirrors": ConfigManager.normalize_save_mirrors(
-                save_path, self._mirror_paths()
+                save_path, self._list_paths(self.mirrors_list)
             ),
             "download_now": self.download_check.isChecked(),
             "create_path": self.create_path_check.isChecked(),

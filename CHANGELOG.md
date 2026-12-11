@@ -2,6 +2,26 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.18 — 2026-12-11
+
+### Summary
+
+> - Formulaire jeu catégorisé (exe / saves) ; multi-exe = même jeu ; choix sync si copies locales divergent.
+
+### New
+
+#### UI
+- Formulaire **Ajouter / Modifier** : listes séparées Exécutables et Sauvegardes (+ lignes)
+- Dialogue conflit : sélection d’une version locale quand les miroirs divergent
+
+#### Sync / Watcher
+- `extra_exes` : n’importe quel launcher du jeu déclenche la sync à la fermeture
+- Alignement / upload depuis la copie locale choisie (plus seulement « la plus récente » en silence)
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.17, ou installez `SlotKeeper_setup.exe` 1.0.18
+
 ## 1.0.17 — 2026-12-11
 
 ### Summary

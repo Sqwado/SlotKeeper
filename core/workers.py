@@ -80,14 +80,17 @@ class ConnectAndRefreshWorker(QThread):
 
             # Prépare le local AVANT d'ouvrir SFTP (pas de session idle pendant rglob)
             # Parmi primary + miroirs, on compare la save locale la plus récente.
-            from core.sync_engine import pick_newest_local_save
+            from core.sync_engine import collect_local_variants, pick_newest_local_save
 
             installed = self.config.get_installed_games(username)
             self.progress.emit("Analyse locale…")
             local_metas: dict[str, Any] = {}
             newest_paths: dict[str, str] = {}
+            local_variants_map: dict[str, list[dict[str, Any]]] = {}
             for game_id, local_info in installed.items():
                 paths = ConfigManager.game_all_save_paths(local_info)
+                variants = collect_local_variants(paths)
+                local_variants_map[game_id] = variants
                 newest_path, newest_meta = pick_newest_local_save(paths)
                 if newest_path is None:
                     primary = str(local_info.get("local_save_path") or "")
@@ -120,7 +123,9 @@ class ConnectAndRefreshWorker(QThread):
                         username=username,
                         local_meta=local_metas.get(game_id),
                     )
-                    comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
+                    payload = SyncEngine.comparison_to_dict(comparison)
+                    payload["local_variants"] = local_variants_map.get(game_id) or []
+                    comparisons[game_id] = payload
                 except Exception as exc:  # noqa: BLE001
                     comparisons[game_id] = _comparison_error_payload(game_id, exc)
                     self.progress.emit(f"Erreur {game_id} : {exc}")
@@ -158,6 +163,7 @@ class SyncActionWorker(QThread):
         decision: SyncDecision,
         local_save_path: str | None = None,
         is_single_file: bool | None = None,
+        preferred_local_path: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -165,6 +171,7 @@ class SyncActionWorker(QThread):
         self.decision = decision
         self.local_save_path = local_save_path
         self.is_single_file = is_single_file
+        self.preferred_local_path = preferred_local_path
 
     def run(self) -> None:
         sftp = SftpService()
@@ -196,6 +203,7 @@ class SyncActionWorker(QThread):
                 progress=_progress,
                 is_single_file=self.is_single_file,
                 all_local_paths=all_paths,
+                preferred_local_path=self.preferred_local_path,
             )
             self.finished_ok.emit(self.game_id, action)
         except Exception as exc:  # noqa: BLE001
@@ -219,6 +227,7 @@ class UpdateGameWorker(QThread):
         exe_path: str,
         local_save_path: str,
         local_save_mirrors: list[str] | None = None,
+        extra_exes: list[str] | None = None,
         *,
         update_catalog: bool = True,
         realign_mirrors: bool = True,
@@ -230,6 +239,7 @@ class UpdateGameWorker(QThread):
         self.exe_path = exe_path
         self.local_save_path = local_save_path
         self.local_save_mirrors = list(local_save_mirrors or [])
+        self.extra_exes = list(extra_exes or [])
         self.update_catalog = update_catalog
         self.realign_mirrors = realign_mirrors
 
@@ -247,6 +257,7 @@ class UpdateGameWorker(QThread):
                 local_save_path=self.local_save_path,
                 user=username,
                 local_save_mirrors=self.local_save_mirrors,
+                extra_exes=self.extra_exes,
             )
 
             if self.realign_mirrors and self.local_save_mirrors:
@@ -304,6 +315,7 @@ class PublishGameWorker(QThread):
         local_save_path: str,
         upload_now: bool,
         local_save_mirrors: list[str] | None = None,
+        extra_exes: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -312,6 +324,7 @@ class PublishGameWorker(QThread):
         self.exe_path = exe_path
         self.local_save_path = local_save_path
         self.local_save_mirrors = list(local_save_mirrors or [])
+        self.extra_exes = list(extra_exes or [])
         self.upload_now = upload_now
 
     def run(self) -> None:
@@ -328,6 +341,7 @@ class PublishGameWorker(QThread):
                 local_save_path=self.local_save_path,
                 user=username,
                 local_save_mirrors=self.local_save_mirrors,
+                extra_exes=self.extra_exes,
             )
 
             info = connection_info_from_config(self.config)
@@ -391,6 +405,7 @@ class LinkCloudGameWorker(QThread):
         create_path: bool,
         is_single_file: bool,
         local_save_mirrors: list[str] | None = None,
+        extra_exes: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -401,6 +416,7 @@ class LinkCloudGameWorker(QThread):
         self.create_path = create_path
         self.is_single_file = is_single_file
         self.local_save_mirrors = list(local_save_mirrors or [])
+        self.extra_exes = list(extra_exes or [])
 
     def run(self) -> None:
         sftp = SftpService()
@@ -416,6 +432,7 @@ class LinkCloudGameWorker(QThread):
                 exe_path=self.exe_path,
                 local_save_path=self.local_save_path,
                 local_save_mirrors=self.local_save_mirrors,
+                extra_exes=self.extra_exes,
             )
             linked = True
 

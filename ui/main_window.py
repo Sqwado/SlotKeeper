@@ -646,11 +646,17 @@ class MainWindow(QMainWindow):
             return
         installed = self.config.get_installed_games()
         catalog_games = self.catalog.get("games", {})
-        watched: dict[str, dict[str, str]] = {}
+        watched: dict[str, dict] = {}
         for game_id, info in installed.items():
-            exe_path = info.get("exe_path", "")
-            exe_name = catalog_games.get(game_id, {}).get("exe_name") or Path(exe_path).name
-            watched[game_id] = {"exe_path": exe_path, "exe_name": exe_name}
+            exe_paths = ConfigManager.game_all_exe_paths(info)
+            catalog_name = catalog_games.get(game_id, {}).get("exe_name")
+            exe_names = [catalog_name] if catalog_name else []
+            watched[game_id] = {
+                "exe_path": exe_paths[0] if exe_paths else "",
+                "exe_paths": exe_paths,
+                "exe_name": catalog_name or (Path(exe_paths[0]).name if exe_paths else ""),
+                "exe_names": exe_names,
+            }
         self.watcher.set_games(watched)
 
     def _game_display_name(self, game_id: str) -> str:
@@ -747,10 +753,14 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
 
     def _prompt_conflicts_for_all(self) -> None:
+        from core.sync_engine import locals_diverge
+
         for game_id, comparison in self.comparisons.items():
             if game_id in self.running_games:
                 continue
-            if comparison.get("result") in _CONFLICT_RESULTS:
+            if comparison.get("result") in _CONFLICT_RESULTS or locals_diverge(
+                comparison.get("local_variants") or []
+            ):
                 self._resolve_conflict(game_id, comparison)
 
     # ------------------------------------------------------------------ Render
@@ -790,9 +800,15 @@ class MainWindow(QMainWindow):
             ]
             primary = str(info.get("local_save_path", "") or "")
             mirrors = ConfigManager.game_save_mirrors(info)
+            extra_exes = ConfigManager.game_extra_exes(info)
             subtitle = primary
+            extras: list[str] = []
             if mirrors:
-                subtitle = f"{primary}\n+ {len(mirrors)} miroir(s)"
+                extras.append(f"{len(mirrors)} save(s)")
+            if extra_exes:
+                extras.append(f"{len(extra_exes)} exe(s)")
+            if extras:
+                subtitle = f"{primary}\n+ {' · '.join(extras)}"
             card = GameCard(
                 game_id,
                 name,
@@ -892,6 +908,7 @@ class MainWindow(QMainWindow):
                 local_save_path=data["local_save_path"],
                 upload_now=data["upload_now"],
                 local_save_mirrors=data.get("local_save_mirrors") or [],
+                extra_exes=data.get("extra_exes") or [],
             )
             self._keep_worker(worker)
             worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
@@ -923,6 +940,7 @@ class MainWindow(QMainWindow):
                 exe_path=str(game.get("exe_path") or ""),
                 save_path=str(game.get("local_save_path") or ""),
                 save_mirrors=ConfigManager.game_save_mirrors(game),
+                extra_exes=ConfigManager.game_extra_exes(game),
                 edit_mode=True,
             )
             if dialog.exec() != dialog.DialogCode.Accepted:
@@ -936,6 +954,7 @@ class MainWindow(QMainWindow):
                 exe_path=data["exe_path"],
                 local_save_path=data["local_save_path"],
                 local_save_mirrors=data.get("local_save_mirrors") or [],
+                extra_exes=data.get("extra_exes") or [],
                 update_catalog=self._can_connect(),
                 realign_mirrors=True,
             )
@@ -971,6 +990,7 @@ class MainWindow(QMainWindow):
                 create_path=data["create_path"],
                 is_single_file=data["is_single_file"],
                 local_save_mirrors=data.get("local_save_mirrors") or [],
+                extra_exes=data.get("extra_exes") or [],
             )
             self._keep_worker(worker)
             self.statusBar().showMessage("Liaison du jeu Cloud…")
@@ -1022,7 +1042,11 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Sync", "Actualisation… relancez la synchro ensuite.")
             return
         result = comparison.get("result")
-        if result == CompareResult.EQUAL.value:
+        from core.sync_engine import locals_diverge
+
+        if result == CompareResult.EQUAL.value and not locals_diverge(
+            comparison.get("local_variants") or []
+        ):
             QMessageBox.information(self, "À jour", "Local et Cloud sont déjà synchronisés.")
             return
         self._resolve_conflict(game_id, comparison)
@@ -1039,11 +1063,20 @@ class MainWindow(QMainWindow):
                 return
             if dialog.decision == SyncDecision.IGNORE:
                 return
-            self._run_sync_action(game_id, dialog.decision)
+            self._run_sync_action(
+                game_id,
+                dialog.decision,
+                preferred_local_path=dialog.selected_local_path,
+            )
         finally:
             self._end_modal(key)
 
-    def _run_sync_action(self, game_id: str, decision: SyncDecision) -> None:
+    def _run_sync_action(
+        self,
+        game_id: str,
+        decision: SyncDecision,
+        preferred_local_path: str | None = None,
+    ) -> None:
         if game_id in self._syncing_games:
             self.statusBar().showMessage(f"{game_id} : synchronisation déjà en cours")
             return
@@ -1056,6 +1089,7 @@ class MainWindow(QMainWindow):
             game_id,
             decision,
             is_single_file=single_flag,
+            preferred_local_path=preferred_local_path,
         )
         self._keep_worker(worker)
         self.statusBar().showMessage(f"Synchronisation de {game_id}…")
@@ -1085,15 +1119,22 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Jeu lancé : {self._game_display_name(game_id)}")
 
     def _on_game_closed(self, game_id: str) -> None:
-        from core.sync_engine import SyncEngine, pick_newest_local_save
+        from core.sync_engine import (
+            SyncEngine,
+            collect_local_variants,
+            format_mtime,
+            format_size,
+            locals_diverge,
+            pick_newest_local_save,
+        )
 
         self.running_games.discard(game_id)
         self._render_lists()
         name = self._game_display_name(game_id)
 
-        # Parmi primary + miroirs : la save la plus récente (n'importe quel launcher)
         game = self.config.get_game(game_id)
         all_paths = ConfigManager.game_all_save_paths(game)
+        variants = collect_local_variants(all_paths)
         newest_path, newest_meta = pick_newest_local_save(all_paths)
         cloud = (self.comparisons.get(game_id) or {}).get("cloud") or {}
         cloud_sig = str(cloud.get("content_sig") or "")
@@ -1103,6 +1144,24 @@ class MainWindow(QMainWindow):
             and newest_meta.content_sig
             and newest_meta.content_sig == cloud_sig
         )
+
+        # Copies locales divergentes → choix explicite (quelle version garder)
+        if locals_diverge(variants):
+            comparison = dict(self.comparisons.get(game_id) or {})
+            comparison["local_variants"] = variants
+            if "local" not in comparison and newest_meta.exists:
+                comparison["local"] = newest_meta.to_dict()
+                comparison.setdefault(
+                    "local_mtime_label", format_mtime(newest_meta.latest_mtime)
+                )
+                comparison.setdefault(
+                    "local_size_label", format_size(newest_meta.total_size)
+                )
+            if "cloud" not in comparison:
+                comparison["cloud"] = cloud
+            self.statusBar().showMessage(f"Jeu fermé : {name} — copies locales différentes")
+            self._resolve_conflict(game_id, comparison)
+            return
 
         if local_matches_cloud and len(all_paths) <= 1:
             self.statusBar().showMessage(f"Jeu fermé : {name} (déjà synchronisé)")
@@ -1137,7 +1196,11 @@ class MainWindow(QMainWindow):
             QSystemTrayIcon.MessageIcon.Information,
             2500,
         )
-        self._run_sync_action(game_id, SyncDecision.KEEP_LOCAL)
+        self._run_sync_action(
+            game_id,
+            SyncDecision.KEEP_LOCAL,
+            preferred_local_path=newest_path,
+        )
 
     def _on_watcher_status(self, game_id: str, state: str) -> None:
         if state == "running":

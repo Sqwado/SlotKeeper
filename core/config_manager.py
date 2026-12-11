@@ -264,15 +264,15 @@ class ConfigManager:
         return self.get_installed_games(user).get(game_id)
 
     @staticmethod
-    def normalize_save_mirrors(
+    def _normalize_path_list(
         primary: str,
-        mirrors: list[str] | tuple[str, ...] | None,
+        extras: list[str] | tuple[str, ...] | None,
     ) -> list[str]:
-        """Déduplique les miroirs et exclut le chemin principal."""
+        """Déduplique une liste de chemins et exclut le principal."""
         primary_key = expand_env_path(primary).strip().lower()
         seen: set[str] = {primary_key} if primary_key else set()
         cleaned: list[str] = []
-        for raw in mirrors or []:
+        for raw in extras or []:
             path = str(raw or "").strip()
             if not path:
                 continue
@@ -284,11 +284,34 @@ class ConfigManager:
         return cleaned
 
     @staticmethod
+    def normalize_save_mirrors(
+        primary: str,
+        mirrors: list[str] | tuple[str, ...] | None,
+    ) -> list[str]:
+        """Déduplique les miroirs de save et exclut le chemin principal."""
+        return ConfigManager._normalize_path_list(primary, mirrors)
+
+    @staticmethod
+    def normalize_extra_exes(
+        primary: str,
+        extras: list[str] | tuple[str, ...] | None,
+    ) -> list[str]:
+        """Déduplique les exe additionnels (même jeu, autres launchers)."""
+        return ConfigManager._normalize_path_list(primary, extras)
+
+    @staticmethod
     def game_save_mirrors(game: dict[str, Any] | None) -> list[str]:
         if not game:
             return []
         primary = str(game.get("local_save_path") or "")
         return ConfigManager.normalize_save_mirrors(primary, game.get("local_save_mirrors") or [])
+
+    @staticmethod
+    def game_extra_exes(game: dict[str, Any] | None) -> list[str]:
+        if not game:
+            return []
+        primary = str(game.get("exe_path") or "")
+        return ConfigManager.normalize_extra_exes(primary, game.get("extra_exes") or [])
 
     @staticmethod
     def game_all_save_paths(game: dict[str, Any] | None) -> list[str]:
@@ -302,6 +325,18 @@ class ConfigManager:
         paths.extend(ConfigManager.game_save_mirrors(game))
         return paths
 
+    @staticmethod
+    def game_all_exe_paths(game: dict[str, Any] | None) -> list[str]:
+        """Tous les exe du même jeu (primary + launchers additionnels)."""
+        if not game:
+            return []
+        primary = str(game.get("exe_path") or "").strip()
+        paths: list[str] = []
+        if primary:
+            paths.append(primary)
+        paths.extend(ConfigManager.game_extra_exes(game))
+        return paths
+
     def upsert_game(
         self,
         game_id: str,
@@ -309,6 +344,7 @@ class ConfigManager:
         local_save_path: str,
         user: str | None = None,
         local_save_mirrors: list[str] | None = None,
+        extra_exes: list[str] | None = None,
     ) -> None:
         user = user or self.active_user
         if not user:
@@ -316,12 +352,15 @@ class ConfigManager:
         self.ensure_user(user)
         games = self.data["user_profiles"][user].setdefault("installed_games", {})
         mirrors = self.normalize_save_mirrors(local_save_path, local_save_mirrors)
+        exes = self.normalize_extra_exes(exe_path, extra_exes)
         entry: dict[str, Any] = {
             "exe_path": exe_path,
             "local_save_path": local_save_path,
         }
         if mirrors:
             entry["local_save_mirrors"] = mirrors
+        if exes:
+            entry["extra_exes"] = exes
         games[game_id] = entry
         self.save()
 

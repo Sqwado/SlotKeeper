@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import psutil
 from PySide6.QtCore import QThread, Signal
@@ -30,11 +31,11 @@ class ProcessWatcher(QThread):
         self._running = False
         self._stop_event = threading.Event()
         self._games_lock = threading.Lock()
-        self._games: dict[str, dict[str, str]] = {}
+        self._games: dict[str, dict[str, Any]] = {}
         self._states: dict[str, GameProcessState] = {}
         self._lock_games: set[str] = set()
 
-    def set_games(self, games: dict[str, dict[str, str]]) -> None:
+    def set_games(self, games: dict[str, dict[str, Any]]) -> None:
         with self._games_lock:
             self._games = dict(games)
             for game_id in games:
@@ -84,19 +85,49 @@ class ProcessWatcher(QThread):
         return names, paths
 
     @staticmethod
+    def _meta_exe_paths(meta: dict[str, Any]) -> list[str]:
+        raw_list = meta.get("exe_paths")
+        if isinstance(raw_list, (list, tuple)):
+            return [str(p).strip() for p in raw_list if str(p).strip()]
+        exe_path = str(meta.get("exe_path") or "").strip()
+        return [exe_path] if exe_path else []
+
+    @staticmethod
+    def _meta_exe_names(meta: dict[str, Any], exe_paths: list[str]) -> list[str]:
+        names: list[str] = []
+        raw_list = meta.get("exe_names")
+        if isinstance(raw_list, (list, tuple)):
+            names.extend(str(n).strip() for n in raw_list if str(n).strip())
+        single = str(meta.get("exe_name") or "").strip()
+        if single:
+            names.append(single)
+        for path in exe_paths:
+            names.append(Path(path).name)
+        # dédup en conservant l'ordre
+        seen: set[str] = set()
+        unique: list[str] = []
+        for name in names:
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(name)
+        return unique
+
+    @classmethod
     def _is_game_process_running(
-        meta: dict[str, str],
+        cls,
+        meta: dict[str, Any],
         running_names: set[str],
         running_paths: set[str],
     ) -> bool:
-        exe_path = (meta.get("exe_path") or "").strip()
-        exe_name = (meta.get("exe_name") or "").strip()
-        if not exe_name and exe_path:
-            exe_name = Path(exe_path).name
-        if exe_path:
-            return str(Path(exe_path)).lower() in running_paths
-        if exe_name:
-            return exe_name.lower() in running_names
+        exe_paths = cls._meta_exe_paths(meta)
+        for exe_path in exe_paths:
+            if str(Path(exe_path)).lower() in running_paths:
+                return True
+        for exe_name in cls._meta_exe_names(meta, exe_paths):
+            if exe_name.lower() in running_names:
+                return True
         return False
 
     def _mark_running(self, game_id: str) -> None:
