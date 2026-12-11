@@ -43,8 +43,22 @@ class ConnectAndRefreshWorker(QThread):
         self.config = config
 
     def run(self) -> None:
+        from core.sync_engine import collect_local_metadata
+
         sftp = SftpService()
         try:
+            username = self.config.active_user
+            if not username:
+                raise ValueError("Aucun profil utilisateur actif.")
+
+            # Prépare le local AVANT d'ouvrir SFTP (pas de session idle pendant rglob)
+            installed = self.config.get_installed_games(username)
+            self.progress.emit("Analyse locale…")
+            local_metas = {
+                game_id: collect_local_metadata(local_info["local_save_path"])
+                for game_id, local_info in installed.items()
+            }
+
             sftp_cfg = self.config.sftp
             info = SftpConnectionInfo(
                 host=sftp_cfg["host"],
@@ -57,17 +71,12 @@ class ConnectAndRefreshWorker(QThread):
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
 
-            username = self.config.active_user
-            if not username:
-                raise ValueError("Aucun profil utilisateur actif.")
-
             catalog_svc = CatalogService(sftp)
             self.progress.emit("Lecture du catalogue…")
             catalog_svc.ensure_user_structure(username)
             catalog = catalog_svc.read_catalog(username)
             remote_users = catalog_svc.list_remote_users()
 
-            installed = self.config.get_installed_games(username)
             sync = SyncEngine(sftp)
             comparisons: dict[str, dict[str, Any]] = {}
 
@@ -78,6 +87,7 @@ class ConnectAndRefreshWorker(QThread):
                         game_id=game_id,
                         local_save_path=local_info["local_save_path"],
                         username=username,
+                        local_meta=local_metas.get(game_id),
                     )
                     comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
                 except Exception as exc:  # noqa: BLE001
@@ -94,7 +104,9 @@ class ConnectAndRefreshWorker(QThread):
                     }
                     self.progress.emit(f"Erreur {game_id} : {exc}")
 
-            unlinked = catalog_svc.get_unlinked_games(username, installed.keys())
+            unlinked = catalog_svc.get_unlinked_games(
+                username, installed.keys(), catalog=catalog
+            )
             for game_id, info in unlinked.items():
                 info["has_cloud_save"] = sync.cloud_save_exists(username, game_id)
 
@@ -202,8 +214,20 @@ class PublishGameWorker(QThread):
         self.upload_now = upload_now
 
     def run(self) -> None:
+        from pathlib import Path
+
         sftp = SftpService()
         try:
+            # Travail local avant ouverture SFTP
+            template, is_single = CatalogService.build_template_from_local(self.local_save_path)
+            username = self.config.active_user
+            self.config.upsert_game(
+                game_id=self.game_id,
+                exe_path=self.exe_path,
+                local_save_path=self.local_save_path,
+                user=username,
+            )
+
             sftp_cfg = self.config.sftp
             info = SftpConnectionInfo(
                 host=sftp_cfg["host"],
@@ -216,11 +240,7 @@ class PublishGameWorker(QThread):
             self.progress.emit("Connexion SFTP…")
             sftp.connect(info)
 
-            username = self.config.active_user
             catalog_svc = CatalogService(sftp)
-            template, is_single = CatalogService.build_template_from_local(self.local_save_path)
-            from pathlib import Path
-
             self.progress.emit("Publication du catalogue…")
             catalog_svc.upsert_game_entry(
                 username=username,
@@ -230,13 +250,6 @@ class PublishGameWorker(QThread):
                 save_template_path=template,
                 is_single_file=is_single,
                 machine_name=self.config.machine_name,
-            )
-
-            self.config.upsert_game(
-                game_id=self.game_id,
-                exe_path=self.exe_path,
-                local_save_path=self.local_save_path,
-                user=username,
             )
 
             if self.upload_now:

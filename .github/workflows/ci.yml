@@ -26,7 +26,7 @@ jobs:
           import ast, pathlib, sys
           root = pathlib.Path('.')
           for path in root.rglob('*.py'):
-              if any(p in path.parts for p in ('build', 'dist', '__pycache__', '.git')):
+              if any(p in path.parts for p in ('build', 'dist', '__pycache__', '.git', 'tests')):
                   continue
               ast.parse(path.read_text(encoding='utf-8'))
           sys.path.insert(0, '.')
@@ -37,3 +37,7 @@ jobs:
           assert is_newer('9.9.9', '0.0.1')
           print('verify OK', APP_VERSION)
           "@
+
+      - name: Unit tests (updater)
+        shell: pwsh
+        run: python -m pytest tests/ -q

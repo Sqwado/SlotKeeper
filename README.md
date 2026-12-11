@@ -67,13 +67,43 @@ pip install -r requirements.txt
 py -3.13 main.py
 ```
 
-### Build local (exe)
+### Build local (onedir + setup)
 
 ```powershell
 .\build_exe.bat
 ```
 
-Sortie : `dist\SlotKeeper.exe`
+Sorties :
+- `dist\SlotKeeper\SlotKeeper.exe` (onedir — démarrage rapide)
+- `dist\SlotKeeper-portable.zip`
+- `dist\SlotKeeper_setup.exe` (si Inno Setup est installé)
+
+### Tester les mises à jour sans deploy GitHub
+
+```powershell
+# Terminal 1 — feed local
+py -3.13 scripts\local_update_server.py --version 9.9.9 --dummy
+
+# Terminal 2 — app avec overrides
+$env:SLOTKEEPER_UPDATE_BASE_URL="http://127.0.0.1:8765"
+$env:SLOTKEEPER_ALLOW_UPDATE_IN_DEV="1"
+$env:SLOTKEEPER_UPDATE_ALLOW_SMALL="1"
+py -3.13 main.py
+# Menu tray → Vérifier les mises à jour
+```
+
+Ou en une commande (smoke + lancement) :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\test_update_local.ps1 -DryRunOnly
+powershell -ExecutionPolicy Bypass -File scripts\test_update_local.ps1
+```
+
+Tests unitaires :
+
+```powershell
+py -3.13 -m pytest tests/ -q
+```
 
 ### Installateur Inno Setup (local)
 
@@ -81,7 +111,7 @@ Sortie : `dist\SlotKeeper.exe`
 2. Compiler :
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.12 installer\SlotKeeper.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.13 installer\SlotKeeper.iss
 ```
 
 Sortie : `dist\SlotKeeper_setup.exe`

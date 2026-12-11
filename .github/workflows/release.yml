@@ -101,11 +101,11 @@ jobs:
           python scripts/sync_locale_bundle.py
           python scripts/build_icons.py
 
-      - name: Build SlotKeeper.exe (PyInstaller)
+      - name: Build SlotKeeper onedir (PyInstaller)
         shell: pwsh
         run: |
-          # Aligné sur build_exe.bat : pas de --collect-all (évite WebEngine/3D/QML)
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
+          # Aligné sur build_exe.bat : --onedir (pas d'extraction _MEI à chaque start)
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --noupx `
             --name SlotKeeper `
             --icon icon.ico `
             --add-data "icon.ico;." `
@@ -146,7 +146,9 @@ jobs:
             --exclude-module=PySide6.QtUiTools `
             --exclude-module=PySide6.scripts `
             main.py
-          if (-not (Test-Path "dist/SlotKeeper.exe")) { throw "SlotKeeper.exe manquant" }
+          if (-not (Test-Path "dist/SlotKeeper/SlotKeeper.exe")) { throw "SlotKeeper.exe manquant (onedir)" }
+          Compress-Archive -Path "dist/SlotKeeper\*" -DestinationPath "dist/SlotKeeper-portable.zip" -Force
+          if (-not (Test-Path "dist/SlotKeeper-portable.zip")) { throw "SlotKeeper-portable.zip manquant" }
 
       - name: Compile installer
         shell: pwsh
@@ -181,7 +183,7 @@ jobs:
             --changelog $env:REL_CHANGELOG `
             --update-json "dist/update.json" `
             --installer "dist/SlotKeeper_setup.exe" `
-            --portable "dist/SlotKeeper.exe" `
+            --portable "dist/SlotKeeper-portable.zip" `
             --json-only
           Get-Content dist/update.json
 
@@ -196,7 +198,7 @@ jobs:
             --blurb $env:REL_CHANGELOG `
             --output "dist/RELEASE_NOTES.md" `
             --asset "dist/SlotKeeper_setup.exe" `
-            --asset "dist/SlotKeeper.exe" `
+            --asset "dist/SlotKeeper-portable.zip" `
             --asset "dist/update.json"
           Get-Content dist/RELEASE_NOTES.md
 
@@ -211,7 +213,7 @@ jobs:
           generate_release_notes: false
           files: |
             dist/SlotKeeper_setup.exe
-            dist/SlotKeeper.exe
+            dist/SlotKeeper-portable.zip
             dist/update.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

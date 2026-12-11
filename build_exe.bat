@@ -15,8 +15,8 @@ if errorlevel 1 exit /b 1
 %PY% scripts\build_icons.py
 if errorlevel 1 exit /b 1
 
-REM Pas de --collect-all PySide6 : ça tire WebEngine/3D/QML/SQL et génère des warnings inutiles.
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name SlotKeeper ^
+REM --onedir : pas d'extraction _MEI a chaque lancement (cold start + update)
+%PY% -m PyInstaller --noconfirm --clean --onedir --windowed --noupx --name SlotKeeper ^
   --icon icon.ico ^
   --add-data "icon.ico;." ^
   --add-data "installer/icon.ico;installer" ^
@@ -45,7 +45,11 @@ set ERR=%ERRORLEVEL%
 if not "%ERR%"=="0" goto :build_fail
 
 echo(
-echo Executable: dist\SlotKeeper.exe
+echo Onedir: dist\SlotKeeper\SlotKeeper.exe
+
+echo Creating portable zip...
+%PY% -c "import shutil; from pathlib import Path; root=Path('dist'); z=root/'SlotKeeper-portable'; shutil.make_archive(str(z), 'zip', root='dist', base_dir='SlotKeeper'); print('Portable:', z.with_suffix('.zip'))"
+if errorlevel 1 goto :build_fail
 
 set "ISCC="
 if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
@@ -55,7 +59,7 @@ if not defined ISCC goto :no_iscc
 
 echo(
 echo Building installer with Inno Setup...
-"%ISCC%" /DMyAppVersion=1.0.12 "installer\SlotKeeper.iss"
+"%ISCC%" /DMyAppVersion=1.0.13 "installer\SlotKeeper.iss"
 if errorlevel 1 goto :installer_fail
 echo Installer: dist\SlotKeeper_setup.exe
 goto :done
@@ -63,7 +67,7 @@ goto :done
 :build_fail
 echo(
 echo BUILD FAILED. exit=%ERR%
-echo If Acces refuse on dist\SlotKeeper.exe, quit SlotKeeper from the tray and retry.
+echo If Acces refuse on dist\SlotKeeper, quit SlotKeeper from the tray and retry.
 exit /b %ERR%
 
 :installer_fail
@@ -74,7 +78,7 @@ exit /b 1
 :no_iscc
 echo(
 echo Inno Setup not found - skipped installer.
-echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.12 installer\SlotKeeper.iss
+echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.13 installer\SlotKeeper.iss
 goto :done
 
 :done

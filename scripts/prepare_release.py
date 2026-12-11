@@ -81,7 +81,7 @@ def write_update_json(
         f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper_setup.exe"
     )
     portable_url = (
-        f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper.exe"
+        f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper-portable.zip"
     )
     payload: dict = {
         "latest_version": version,
@@ -111,7 +111,7 @@ def main() -> int:
         default=str(ROOT / "dist" / "update.json"),
     )
     parser.add_argument("--installer", default="", help="Chemin local setup pour sha256")
-    parser.add_argument("--portable", default="", help="Chemin local exe pour sha256")
+    parser.add_argument("--portable", default="", help="Chemin local SlotKeeper-portable.zip pour sha256")
     parser.add_argument(
         "--json-only",
         action="store_true",

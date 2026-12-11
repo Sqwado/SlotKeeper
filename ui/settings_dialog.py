@@ -238,6 +238,8 @@ class SettingsDialog(QDialog):
         )
 
     def _test_connection(self) -> None:
+        if self._test_worker is not None and self._test_worker.isRunning():
+            return
         info = self._connection_info()
         if not info.host or not info.username or not info.private_key_path:
             QMessageBox.warning(self, tr("settings.test_title"), tr("settings.test_need"))

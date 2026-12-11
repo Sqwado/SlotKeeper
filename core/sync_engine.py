@@ -114,8 +114,11 @@ class SyncEngine:
         game_id: str,
         local_save_path: str,
         username: str,
+        local_meta: PathMetadata | None = None,
     ) -> SyncComparison:
-        local_meta = collect_local_metadata(local_save_path)
+        # local_meta peut être précalculé avant sftp.connect() pour réduire la session ouverte
+        if local_meta is None:
+            local_meta = collect_local_metadata(local_save_path)
         remote_data = self.resolve_remote_save_path(username, game_id)
         if remote_data:
             cloud_meta = self._cloud_metadata_for_compare(remote_data, username, game_id)

@@ -100,12 +100,14 @@ class CatalogService:
         self,
         username: str,
         installed_game_ids: set[str] | list[str],
+        catalog: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        catalog = self.read_catalog(username)
+        # catalog déjà chargé évite une 2ᵉ lecture SFTP
+        data = catalog if catalog is not None else self.read_catalog(username)
         installed = set(installed_game_ids)
         return {
             game_id: info
-            for game_id, info in catalog.get("games", {}).items()
+            for game_id, info in data.get("games", {}).items()
             if game_id not in installed
         }
 

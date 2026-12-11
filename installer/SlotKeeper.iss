@@ -1,4 +1,4 @@
-; SlotKeeper — installateur Inno Setup
+; SlotKeeper — installateur Inno Setup (onedir)
 ; Icône : méthode standard Inno (FAQ + docs SetupIconFile)
 ;   SetupIconFile=icon.ico          → icône du setup.exe
 ;   UninstallDisplayIcon={app}\exe  → icône dans Apps & fonctionnalités
@@ -6,7 +6,7 @@
 ; Le .ico doit contenir au moins 16, 32, 48, 64, 256 (recommandation officielle).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.12"
+  #define MyAppVersion "1.0.13"
 #endif
 
 #define MyAppName "SlotKeeper"
@@ -59,15 +59,16 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Lancer SlotKeeper avec Windows (zone de notification)"; GroupDescription: "Démarrage"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Onedir complet
+Source: "..\dist\SlotKeeper\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\logo-mark-256.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
+; Une seule entrée Run (ValueName=SlotKeeper) — l'app purge les doublons au démarrage
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotKeeper"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]

@@ -2,6 +2,35 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.13 — 2026-12-11
+
+### Summary
+
+> - Update launcher robuste (prepare à chaud → fermeture courte → swap onedir), packaging `--onedir`, démarrage Windows allégé, SFTP à la demande, tests locaux sans deploy.
+
+### Changed
+
+#### Updates
+- Prepare à chaud : download + extract zip avant quit ; fast-path `robocopy` (Inno en fallback)
+- Helper silencieux (`wscript` + PowerShell Hidden) — plus de terminal visible
+- Relance unique, sync ARP (`DisplayVersion` / Applications), report au prochain démarrage possible
+- Asset portable = `SlotKeeper-portable.zip` ; feed local via `SLOTKEEPER_UPDATE_BASE_URL`
+
+#### Packaging / Startup
+- PyInstaller `--onedir` (froid start sans extraction `_MEI`)
+- Une seule entrée démarrage Windows ; purge des doublons Run
+- Boot `--minimized` différé (watcher / SFTP / check update)
+
+#### Sync & UI
+- `sync_on_app_startup` respecté (plus de refresh forcé si désactivé)
+- Métadonnées locales avant connexion SFTP ; moins d’allers-retours catalogue
+- Dialogues en singleton (update, settings, add/link, conflits)
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.12, ou installez `SlotKeeper_setup.exe` 1.0.13
+2. Pour tests locaux sans GitHub : `scripts/local_update_server.py` + env `SLOTKEEPER_UPDATE_*`
+
 ## 1.0.12 — 2026-12-11
 
 ### Summary

@@ -115,17 +115,26 @@ class SftpService:
         if known_hosts.is_file():
             client.load_host_keys(str(known_hosts))
         client.set_missing_host_key_policy(_PersistingHostKeyPolicy(known_hosts))
-        client.connect(
-            hostname=info.host,
-            port=int(info.port),
-            username=info.username,
-            pkey=pkey,
-            look_for_keys=False,
-            allow_agent=False,
-            timeout=20,
-        )
-        self._client = client
-        self._sftp = client.open_sftp()
+        try:
+            client.connect(
+                hostname=info.host,
+                port=int(info.port),
+                username=info.username,
+                pkey=pkey,
+                look_for_keys=False,
+                allow_agent=False,
+                timeout=20,
+            )
+            self._client = client
+            self._sftp = client.open_sftp()
+        except Exception:
+            try:
+                client.close()
+            except Exception:
+                pass
+            self._client = None
+            self._sftp = None
+            raise
         # Normalise remote_root (relatif / ~) vers un chemin absolu SFTP
         try:
             root = (info.remote_root or "/").strip() or "/"
@@ -149,10 +158,21 @@ class SftpService:
                 pass
             self._client = None
 
+    def __enter__(self) -> SftpService:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.disconnect()
+
+    def connected_session(self, info: SftpConnectionInfo) -> SftpService:
+        """Ouvre la connexion ; utiliser avec `with sftp.connected_session(info):`."""
+        self.connect(info)
+        return self
+
     def test_connection(self, info: SftpConnectionInfo) -> str:
         """Teste la connexion et retourne un message de succès."""
-        self.connect(info)
         try:
+            self.connect(info)
             root = info.remote_root.rstrip("/")
             self.ensure_remote_dir(root)
             listing = self._sftp.listdir(root)  # type: ignore[union-attr]
@@ -277,16 +297,24 @@ class SftpService:
 
     def list_file_entries(self, remote_path: str) -> list[tuple[str, int]]:
         """Liste (chemin relatif posix, taille) sous remote_path."""
+        entries, _mtime = self._walk_remote_files(remote_path)
+        return entries
+
+    def _walk_remote_files(self, remote_path: str) -> tuple[list[tuple[str, int]], float]:
+        """Un seul parcours : (chemin, taille) + latest mtime."""
         if not self.exists(remote_path):
-            return []
+            return [], 0.0
         sftp = self._require()
         attrs = sftp.stat(remote_path)
         if not stat.S_ISDIR(attrs.st_mode):
             name = remote_path.rsplit("/", 1)[-1]
-            return [(name, int(attrs.st_size or 0))]
+            return [(name, int(attrs.st_size or 0))], float(attrs.st_mtime or 0)
+
         entries: list[tuple[str, int]] = []
+        latest = 0.0
 
         def walk(path: str, prefix: str) -> None:
+            nonlocal latest
             for entry in sftp.listdir_attr(path):
                 child = f"{path.rstrip('/')}/{entry.filename}"
                 rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
@@ -294,27 +322,12 @@ class SftpService:
                     walk(child, rel)
                 else:
                     entries.append((rel, int(entry.st_size or 0)))
-
-        walk(remote_path, "")
-        return entries
-
-    def _latest_mtime(self, remote_path: str) -> float:
-        sftp = self._require()
-        latest = 0.0
-
-        def walk(path: str) -> None:
-            nonlocal latest
-            for entry in sftp.listdir_attr(path):
-                child = f"{path.rstrip('/')}/{entry.filename}"
-                if stat.S_ISDIR(entry.st_mode):
-                    walk(child)
-                else:
                     mtime = float(entry.st_mtime or 0)
                     if mtime > latest:
                         latest = mtime
 
-        walk(remote_path)
-        return latest
+        walk(remote_path, "")
+        return entries, latest
 
     def collect_metadata(self, remote_path: str) -> PathMetadata:
         meta = PathMetadata(path=remote_path)
@@ -334,10 +347,10 @@ class SftpService:
             meta.content_sig = content_signature([(name, meta.total_size)])
             return meta
 
-        file_entries = self.list_file_entries(remote_path)
+        file_entries, latest = self._walk_remote_files(remote_path)
         meta.file_count = len(file_entries)
         meta.total_size = sum(size for _, size in file_entries)
-        meta.latest_mtime = self._latest_mtime(remote_path)
+        meta.latest_mtime = latest
         meta.content_sig = content_signature(file_entries)
         return meta
 

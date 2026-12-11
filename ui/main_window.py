@@ -31,10 +31,14 @@ from core.sync_engine import CompareResult, SyncDecision
 from core.updater import (
     UpdateCheckWorker,
     UpdateInfo,
+    consume_just_updated,
+    defer_prepared_update,
     handoff_and_quit,
+    load_pending_update,
     prompt_and_prepare_update,
 )
 from core.version import APP_VERSION, GITHUB_REPO
+from core.windows_integration import ensure_single_autostart
 from core.workers import (
     ConnectAndRefreshWorker,
     LinkCloudGameWorker,
@@ -70,8 +74,15 @@ _CONFLICT_RESULTS = frozenset(
 )
 
 
+_CACHED_APP_ICON: QIcon | None = None
+
+
 def build_app_icon() -> QIcon:
     """Charge le logo SlotKeeper (ICO/PNG), fallback vectoriel simple."""
+    global _CACHED_APP_ICON
+    if _CACHED_APP_ICON is not None and not _CACHED_APP_ICON.isNull():
+        return _CACHED_APP_ICON
+
     import sys
 
     roots = [Path(__file__).resolve().parent.parent]
@@ -93,6 +104,7 @@ def build_app_icon() -> QIcon:
         if path.exists():
             icon = QIcon(str(path))
             if not icon.isNull():
+                _CACHED_APP_ICON = icon
                 return icon
 
     # Fallback si assets absents
@@ -109,7 +121,8 @@ def build_app_icon() -> QIcon:
     painter.drawRoundedRect(14, 32, 36, 7, 3, 3)
     painter.drawRoundedRect(14, 42, 26, 7, 3, 3)
     painter.end()
-    return QIcon(pixmap)
+    _CACHED_APP_ICON = QIcon(pixmap)
+    return _CACHED_APP_ICON
 
 
 class GameCard(QFrame):
@@ -190,11 +203,14 @@ class MainWindow(QMainWindow):
         self._refresh_pending = False
         self._refresh_pending_conflicts = False
         self._pending_update_info: UpdateInfo | None = None
+        self._open_modals: set[str] = set()  # singleton : une seule fenêtre modale à la fois
         self._startup_update_check = True
+        self._start_minimized = start_minimized
 
         self._build_ui()
         self._setup_tray()
-        self._setup_watcher()
+        # Watcher créé plus tard (_setup_watcher différé) — boot tray léger
+        self.watcher: ProcessWatcher | None = None
 
         if start_minimized and QSystemTrayIcon.isSystemTrayAvailable():
             # Résident : pas de fenêtre, uniquement l'icône (flèche ^ de la barre des tâches)
@@ -209,17 +225,45 @@ class MainWindow(QMainWindow):
         else:
             self.show()
 
-        if self._can_connect():
-            self.refresh_from_cloud(
-                auto_conflicts=bool(self.config.app_settings.get("sync_on_app_startup", True)),
-                quiet=True,
-            )
-        else:
+        if not self._can_connect():
             self.statusBar().showMessage(tr("main.configure_sftp"))
             self._render_lists()
+        else:
+            self._render_lists()
 
-        if bool(self.config.app_settings.get("check_updates_on_startup", True)):
-            QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
+        # Une seule entrée Run ; purge doublons d'anciennes installs
+        try:
+            from core.windows_integration import is_start_with_windows_enabled
+
+            enabled = bool(self.config.app_settings.get("start_with_windows", False))
+            if not enabled:
+                enabled = is_start_with_windows_enabled()
+            ensure_single_autostart(enabled)
+        except Exception:
+            pass
+
+        # Pending update from previous deferred apply
+        QTimer.singleShot(0, self._maybe_apply_pending_update)
+
+        watcher_delay = 4000 if start_minimized else 800
+        QTimer.singleShot(watcher_delay, self._setup_watcher)
+
+        if self._can_connect() and bool(
+            self.config.app_settings.get("sync_on_app_startup", True)
+        ):
+            refresh_delay = 5000 if start_minimized else 1200
+            QTimer.singleShot(
+                refresh_delay,
+                lambda: self.refresh_from_cloud(auto_conflicts=True, quiet=True),
+            )
+
+        just_updated = consume_just_updated()
+        if (
+            not just_updated
+            and bool(self.config.app_settings.get("check_updates_on_startup", True))
+        ):
+            update_delay = 15000 if start_minimized else 10000
+            QTimer.singleShot(update_delay, lambda: self.check_for_updates(manual=False))
 
     # ------------------------------------------------------------------ UI
 
@@ -361,9 +405,26 @@ class MainWindow(QMainWindow):
                 self.user_combo.setCurrentIndex(idx)
         self.user_combo.blockSignals(False)
 
+    # ------------------------------------------------------------------ Modal singleton
+
+    def _begin_modal(self, key: str) -> bool:
+        """Empêche d'ouvrir deux dialogues (settings / update / conflit…)."""
+        if self._open_modals:
+            return False
+        self._open_modals.add(key)
+        return True
+
+    def _end_modal(self, key: str) -> None:
+        self._open_modals.discard(key)
+
+    def _modal_busy(self) -> bool:
+        return bool(self._open_modals)
+
     # ------------------------------------------------------------------ Updates
 
     def check_for_updates(self, manual: bool = False) -> None:
+        if self._modal_busy():
+            return
         if self._update_worker and self._update_worker.isRunning():
             return
         if not GITHUB_REPO:
@@ -395,6 +456,9 @@ class MainWindow(QMainWindow):
     def _on_update_available(self, info: object, manual: bool = False) -> None:
         if not isinstance(info, UpdateInfo):
             return
+        if self._modal_busy():
+            self._pending_update_info = info
+            return
         self.statusBar().showMessage(f"Mise à jour disponible : {info.latest_version}")
         self.tray.showMessage(
             "SlotKeeper",
@@ -416,22 +480,47 @@ class MainWindow(QMainWindow):
         self._start_update_flow(info)
 
     def _start_update_flow(self, info: UpdateInfo) -> None:
-        if self._busy_workers():
-            answer = QMessageBox.question(
+        if not self._begin_modal("update"):
+            self._pending_update_info = info
+            return
+        self._pending_update_info = None
+        try:
+            if self._busy_workers():
+                answer = QMessageBox.question(
+                    self,
+                    "Mise à jour",
+                    "Une synchronisation est en cours. Annuler et mettre à jour maintenant ?\n"
+                    "(Sinon la mise à jour sera proposée plus tard.)",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    self._pending_update_info = info
+                    return
+                self._interrupt_workers()
+            script = prompt_and_prepare_update(self, info)
+            if script is None:
+                self.statusBar().showMessage("Mise à jour annulée")
+                return
+            # Demander restart immédiat vs prochain démarrage
+            restart = QMessageBox.question(
                 self,
                 "Mise à jour",
-                "Une synchronisation est en cours. Annuler et mettre à jour quand même ?",
+                "La mise à jour est prête.\n\n"
+                "Redémarrer maintenant pour l'appliquer ?\n"
+                "(Non = application au prochain démarrage)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
             )
-            if answer != QMessageBox.StandardButton.Yes:
-                self._pending_update_info = info
+            if restart != QMessageBox.StandardButton.Yes:
+                defer_prepared_update(info, script)
+                self.statusBar().showMessage(
+                    f"Mise à jour {info.latest_version} reportée au prochain démarrage"
+                )
                 return
-        script = prompt_and_prepare_update(self, info)
-        if script is None:
-            self.statusBar().showMessage("Mise à jour annulée")
-            return
-        self._apply_prepared_update(script)
+            self._apply_prepared_update(script)
+        finally:
+            self._end_modal("update")
 
     def _busy_workers(self) -> bool:
         if self._syncing_games:
@@ -441,6 +530,15 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _interrupt_workers(self) -> None:
+        for worker in list(self._workers):
+            try:
+                if getattr(worker, "isRunning", lambda: False)():
+                    worker.requestInterruption()
+            except RuntimeError:
+                pass
+        self._syncing_games.clear()
+
     def _wait_workers(self, timeout_ms: int = 8000) -> None:
         for worker in self._workers:
             try:
@@ -449,9 +547,36 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
 
+    def _maybe_apply_pending_update(self) -> None:
+        if self._modal_busy():
+            return
+        pending = load_pending_update()
+        if not pending:
+            return
+        script = Path(str(pending.get("script") or ""))
+        if not script.is_file():
+            return
+        if not self._begin_modal("update"):
+            return
+        try:
+            version = str(pending.get("latest_version") or "")
+            answer = QMessageBox.question(
+                self,
+                "Mise à jour",
+                f"Une mise à jour ({version or 'nouvelle version'}) est prête.\n"
+                "L'appliquer maintenant ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._apply_prepared_update(script)
+        finally:
+            self._end_modal("update")
+
     def _apply_prepared_update(self, script) -> None:
-        """Lance le helper externe puis quitte proprement (pas os._exit)."""
+        """Lance le helper externe puis quitte immédiatement (downtime minimal)."""
         self.statusBar().showMessage("Installation de la mise à jour…")
+        self._interrupt_workers()
         try:
             handoff_and_quit(script)
         except Exception as exc:  # noqa: BLE001
@@ -459,14 +584,14 @@ class MainWindow(QMainWindow):
             return
         self._quit_requested = True
         try:
-            self.watcher.stop()
-            self.watcher.wait(6000)
+            if self.watcher is not None:
+                self.watcher.stop()
         except Exception:
             pass
-        self._wait_workers(3000)
         self.tray.hide()
         self.hide()
-        QTimer.singleShot(200, lambda: QApplication.instance().quit())
+        # Quit immédiat — le helper attend le PID (pas de wait UI bloquant)
+        QTimer.singleShot(50, lambda: QApplication.instance().quit())
 
     def _on_up_to_date(self, latest: str, manual: bool = False) -> None:
         self.statusBar().showMessage(f"À jour (v{APP_VERSION})")
@@ -503,6 +628,8 @@ class MainWindow(QMainWindow):
         worker.finished.connect(_cleanup)
 
     def _update_watcher_games(self) -> None:
+        if self.watcher is None:
+            return
         installed = self.config.get_installed_games()
         catalog_games = self.catalog.get("games", {})
         watched: dict[str, dict[str, str]] = {}
@@ -562,7 +689,12 @@ class MainWindow(QMainWindow):
             self._refresh_pending = False
             self._refresh_pending_conflicts = False
             QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
-        elif self._pending_update_info and self.isVisible() and not self._syncing_games:
+        elif (
+            self._pending_update_info
+            and self.isVisible()
+            and not self._syncing_games
+            and not self._modal_busy()
+        ):
             info = self._pending_update_info
             self._pending_update_info = None
             QTimer.singleShot(500, lambda: self._start_update_flow(info))
@@ -676,43 +808,56 @@ class MainWindow(QMainWindow):
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.config, self)
-        if dialog.exec():
-            set_language(str(self.config.app_settings.get("language", "system")))
-            apply_theme(QApplication.instance(), str(self.config.app_settings.get("theme", "system")))
-            self._retranslate_chrome()
-            self._render_lists()
-            self._reload_user_combo()
-            self.statusBar().showMessage(tr("main.settings_saved"))
-            if self._can_connect():
-                self.refresh_from_cloud(auto_conflicts=False)
+        if not self._begin_modal("settings"):
+            return
+        try:
+            dialog = SettingsDialog(self.config, self)
+            if dialog.exec():
+                set_language(str(self.config.app_settings.get("language", "system")))
+                apply_theme(
+                    QApplication.instance(),
+                    str(self.config.app_settings.get("theme", "system")),
+                )
+                self._retranslate_chrome()
+                self._render_lists()
+                self._reload_user_combo()
+                self.statusBar().showMessage(tr("main.settings_saved"))
+                if self._can_connect():
+                    self.refresh_from_cloud(auto_conflicts=False)
+        finally:
+            self._end_modal("settings")
 
     def _add_game(self) -> None:
         if not self.config.active_user:
             QMessageBox.information(self, "Profil", "Définissez d'abord un utilisateur actif.")
             self._open_settings()
             return
-        dialog = GameDialog(self)
-        if dialog.exec() != dialog.DialogCode.Accepted:
+        if not self._begin_modal("add_game"):
             return
-        existing = set(self.config.get_installed_games().keys()) | set(
-            self.catalog.get("games", {}).keys()
-        )
-        data = dialog.result_data(existing_ids=existing)
-        self.statusBar().showMessage("Publication du jeu…")
-        worker = PublishGameWorker(
-            config=self.config,
-            game_id=data["game_id"],
-            name=data["name"],
-            exe_path=data["exe_path"],
-            local_save_path=data["local_save_path"],
-            upload_now=data["upload_now"],
-        )
-        self._keep_worker(worker)
-        worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
-        worker.finished_ok.connect(self._on_publish_ok)
-        worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
-        worker.start()
+        try:
+            dialog = GameDialog(self)
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            existing = set(self.config.get_installed_games().keys()) | set(
+                self.catalog.get("games", {}).keys()
+            )
+            data = dialog.result_data(existing_ids=existing)
+            self.statusBar().showMessage("Publication du jeu…")
+            worker = PublishGameWorker(
+                config=self.config,
+                game_id=data["game_id"],
+                name=data["name"],
+                exe_path=data["exe_path"],
+                local_save_path=data["local_save_path"],
+                upload_now=data["upload_now"],
+            )
+            self._keep_worker(worker)
+            worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+            worker.finished_ok.connect(self._on_publish_ok)
+            worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
+            worker.start()
+        finally:
+            self._end_modal("add_game")
 
     def _on_publish_ok(self, game_id: str) -> None:
         self.statusBar().showMessage(f"Jeu publié : {game_id}")
@@ -720,25 +865,30 @@ class MainWindow(QMainWindow):
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _link_cloud_game(self, game_id: str, game_info: dict[str, Any]) -> None:
-        dialog = LinkCloudDialog(game_id, game_info, self)
-        if dialog.exec() != dialog.DialogCode.Accepted:
+        if not self._begin_modal("link_cloud"):
             return
-        data = dialog.result_data()
-        worker = LinkCloudGameWorker(
-            config=self.config,
-            game_id=data["game_id"],
-            exe_path=data["exe_path"],
-            local_save_path=data["local_save_path"],
-            download_now=data["download_now"],
-            create_path=data["create_path"],
-            is_single_file=data["is_single_file"],
-        )
-        self._keep_worker(worker)
-        self.statusBar().showMessage("Liaison du jeu Cloud…")
-        worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
-        worker.finished_ok.connect(lambda gid: self._on_link_ok(gid))
-        worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
-        worker.start()
+        try:
+            dialog = LinkCloudDialog(game_id, game_info, self)
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            data = dialog.result_data()
+            worker = LinkCloudGameWorker(
+                config=self.config,
+                game_id=data["game_id"],
+                exe_path=data["exe_path"],
+                local_save_path=data["local_save_path"],
+                download_now=data["download_now"],
+                create_path=data["create_path"],
+                is_single_file=data["is_single_file"],
+            )
+            self._keep_worker(worker)
+            self.statusBar().showMessage("Liaison du jeu Cloud…")
+            worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+            worker.finished_ok.connect(lambda gid: self._on_link_ok(gid))
+            worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
+            worker.start()
+        finally:
+            self._end_modal("link_cloud")
 
     def _on_link_ok(self, game_id: str) -> None:
         self.statusBar().showMessage(f"Jeu lié : {game_id}")
@@ -747,20 +897,27 @@ class MainWindow(QMainWindow):
     def _unlink_game(self, game_id: str) -> None:
         if not game_id or not isinstance(game_id, str):
             return
-        reply = QMessageBox.question(
-            self,
-            "Retirer le jeu",
-            "Retirer ce jeu de la configuration locale ?\n(Les données Cloud resteront intactes.)",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if not self._begin_modal("unlink"):
             return
-        self.config.remove_game(game_id)
-        self.comparisons.pop(game_id, None)
-        self.refresh_from_cloud(auto_conflicts=False)
+        try:
+            reply = QMessageBox.question(
+                self,
+                "Retirer le jeu",
+                "Retirer ce jeu de la configuration locale ?\n(Les données Cloud resteront intactes.)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            self.config.remove_game(game_id)
+            self.comparisons.pop(game_id, None)
+            self.refresh_from_cloud(auto_conflicts=False)
+        finally:
+            self._end_modal("unlink")
 
     def _sync_game(self, game_id: str) -> None:
+        if self._modal_busy():
+            return
         if game_id in self.running_games:
             QMessageBox.information(
                 self,
@@ -780,13 +937,20 @@ class MainWindow(QMainWindow):
         self._resolve_conflict(game_id, comparison)
 
     def _resolve_conflict(self, game_id: str, comparison: dict[str, Any]) -> None:
-        name = self._game_display_name(game_id)
-        dialog = ConflictDialog(name, comparison, self)
-        if dialog.exec() != dialog.DialogCode.Accepted:
+        # Clé par jeu : évite deux conflits du même jeu ; la boucle auto ouvre un par un
+        key = f"conflict:{game_id}"
+        if not self._begin_modal(key):
             return
-        if dialog.decision == SyncDecision.IGNORE:
-            return
-        self._run_sync_action(game_id, dialog.decision)
+        try:
+            name = self._game_display_name(game_id)
+            dialog = ConflictDialog(name, comparison, self)
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            if dialog.decision == SyncDecision.IGNORE:
+                return
+            self._run_sync_action(game_id, dialog.decision)
+        finally:
+            self._end_modal(key)
 
     def _run_sync_action(self, game_id: str, decision: SyncDecision) -> None:
         if game_id in self._syncing_games:
@@ -887,20 +1051,28 @@ class MainWindow(QMainWindow):
                 self._show_from_tray()
 
     def _quit_app(self) -> None:
+        if self._modal_busy():
+            return
         if self._busy_workers():
-            answer = QMessageBox.question(
-                self,
-                "Quitter",
-                "Une synchronisation est en cours. Quitter quand même ?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+            if not self._begin_modal("quit"):
                 return
+            try:
+                answer = QMessageBox.question(
+                    self,
+                    "Quitter",
+                    "Une synchronisation est en cours. Quitter quand même ?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            finally:
+                self._end_modal("quit")
         self._quit_requested = True
-        self.watcher.stop()
-        self.watcher.wait(6000)
-        self._wait_workers(5000)
+        self._interrupt_workers()
+        if self.watcher is not None:
+            self.watcher.stop()
+            self.watcher.wait(2000)
         self.tray.hide()
         QApplication.instance().quit()
 
@@ -909,7 +1081,11 @@ class MainWindow(QMainWindow):
             if QSystemTrayIcon.isSystemTrayAvailable():
                 QTimer.singleShot(0, lambda: self._hide_to_tray(notify=False))
         elif event.type() == QEvent.Type.WindowStateChange and self.isVisible():
-            if self._pending_update_info and not self._syncing_games:
+            if (
+                self._pending_update_info
+                and not self._syncing_games
+                and not self._modal_busy()
+            ):
                 info = self._pending_update_info
                 self._pending_update_info = None
                 QTimer.singleShot(400, lambda: self._start_update_flow(info))
@@ -917,7 +1093,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._quit_requested or not QSystemTrayIcon.isSystemTrayAvailable():
-            self.watcher.stop()
+            if self.watcher is not None:
+                self.watcher.stop()
             event.accept()
             return
         event.ignore()

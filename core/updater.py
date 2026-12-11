@@ -1,4 +1,4 @@
-"""Mise à jour type launcher : préparer → fermer l'app → appliquer → relancer."""
+"""Mise à jour type launcher : préparer à chaud → fermer → swap rapide → relancer."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ import hashlib
 import json
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -30,9 +34,15 @@ from core.version import (
     APP_VERSION,
     GITHUB_REPO,
     INSTALLER_ASSET_NAME,
+    PORTABLE_ZIP_ASSET_NAME,
+    UPDATE_JSON_ASSET_NAME,
+    allow_update_in_dev,
     github_api_latest_release_url,
     github_latest_update_json_url,
     is_newer,
+    is_valid_version,
+    normalize_semver,
+    update_base_url,
 )
 
 logger = logging.getLogger("slotkeeper.updater")
@@ -44,12 +54,14 @@ INNO_UNINSTALL_KEY = (
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall"
     r"\{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}_is1"
 )
+INNO_UNINSTALL_SUBKEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    r"\{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}_is1"
+)
 
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
-# PyInstaller 6.10+ : si ces vars sont héritées, la relance croit être un worker
-# et charge l'ancien _MEI déjà supprimé → Failed to load Python DLL.
 _PYI_ENV_KILL = (
     "_PYI_APPLICATION_HOME_DIR",
     "_PYI_ARCHIVE_FILE",
@@ -58,6 +70,8 @@ _PYI_ENV_KILL = (
     "_MEIPASS",
     "_MEIPASS2",
 )
+
+_VERSION_SAFE_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 def _clean_spawn_env() -> dict[str, str]:
@@ -89,6 +103,23 @@ def update_log_path() -> Path:
     return updates_dir() / "update.log"
 
 
+def pending_update_path() -> Path:
+    return updates_dir() / "update-pending.json"
+
+
+def just_updated_marker_path() -> Path:
+    return updates_dir() / "just-updated.flag"
+
+
+def dry_run_target_dir() -> Path | None:
+    raw = os.environ.get("SLOTKEEPER_UPDATE_TARGET_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
+def updates_allowed() -> bool:
+    return is_frozen() or allow_update_in_dev()
+
+
 def _http_get_json(url: str, timeout: int = 20) -> dict[str, Any]:
     request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
     with urlopen(request, timeout=timeout) as response:
@@ -111,7 +142,6 @@ def _sha256_file(path: Path) -> str:
 
 
 _FETCH_ERRORS = (ValueError, json.JSONDecodeError, OSError, http.client.HTTPException)
-_GOTO_RELAUNCH = "  goto relaunch"
 
 
 def _stream_to_partial(
@@ -202,18 +232,37 @@ def _description_from_update_json(data: dict[str, Any]) -> str:
 
 def _portable_url_from_installer(installer_url: str) -> str:
     if INSTALLER_ASSET_NAME in installer_url:
-        return installer_url.replace(INSTALLER_ASSET_NAME, PORTABLE_ASSET_NAME)
+        return installer_url.replace(INSTALLER_ASSET_NAME, PORTABLE_ZIP_ASSET_NAME)
+    if installer_url.endswith("SlotKeeper.exe"):
+        return installer_url[: -len("SlotKeeper.exe")] + PORTABLE_ZIP_ASSET_NAME
     return ""
 
 
+def _rewrite_asset_url(url: str) -> str:
+    """Si SLOTKEEPER_UPDATE_BASE_URL est défini, réécrit l'URL vers le serveur local."""
+    base = update_base_url()
+    if not base or not url:
+        return url
+    name = url.rstrip("/").rsplit("/", 1)[-1]
+    if not name:
+        return url
+    return f"{base}/{name}"
+
+
 def _info_from_update_json(data: dict[str, Any]) -> UpdateInfo | None:
-    latest = str(data.get("latest_version") or "").strip()
-    installer = str(data.get("installer_url") or "").strip()
-    portable = str(data.get("portable_url") or "").strip() or _portable_url_from_installer(installer)
-    if not latest or not (installer or portable):
+    latest_raw = str(data.get("latest_version") or "").strip()
+    if not latest_raw or not is_valid_version(latest_raw):
+        return None
+    latest = normalize_semver(latest_raw)
+    installer = _rewrite_asset_url(str(data.get("installer_url") or "").strip())
+    portable = str(data.get("portable_url") or "").strip()
+    if not portable:
+        portable = _portable_url_from_installer(installer)
+    portable = _rewrite_asset_url(portable)
+    if not (installer or portable):
         return None
     return UpdateInfo(
-        latest_version=latest.lstrip("vV"),
+        latest_version=latest,
         installer_url=installer,
         portable_url=portable,
         description=_description_from_update_json(data),
@@ -225,7 +274,10 @@ def _info_from_update_json(data: dict[str, Any]) -> UpdateInfo | None:
 
 
 def _info_from_github_release(release: dict[str, Any]) -> UpdateInfo | None:
-    tag = str(release.get("tag_name") or "").lstrip("vV")
+    tag_raw = str(release.get("tag_name") or "").lstrip("vV")
+    if not is_valid_version(tag_raw):
+        return None
+    tag = normalize_semver(tag_raw)
     installer_url = ""
     portable_url = ""
     for asset in release.get("assets") or []:
@@ -233,16 +285,19 @@ def _info_from_github_release(release: dict[str, Any]) -> UpdateInfo | None:
             continue
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if name.lower() == INSTALLER_ASSET_NAME.lower():
+        lower = name.lower()
+        if lower == INSTALLER_ASSET_NAME.lower():
             installer_url = url
-        elif name.lower() == PORTABLE_ASSET_NAME.lower():
+        elif lower in (PORTABLE_ZIP_ASSET_NAME.lower(), PORTABLE_ASSET_NAME.lower()):
             portable_url = url
-    if not tag or (not installer_url and not portable_url):
+    if not installer_url and not portable_url:
         return None
     return UpdateInfo(
         latest_version=tag,
-        installer_url=installer_url,
-        portable_url=portable_url or _portable_url_from_installer(installer_url),
+        installer_url=_rewrite_asset_url(installer_url),
+        portable_url=_rewrite_asset_url(
+            portable_url or _portable_url_from_installer(installer_url)
+        ),
         description=str(release.get("body") or "").strip(),
         release_url=str(release.get("html_url") or ""),
         raw=release,
@@ -251,6 +306,16 @@ def _info_from_github_release(release: dict[str, Any]) -> UpdateInfo | None:
 
 def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
     """Récupère la dernière release (update.json, sinon API GitHub)."""
+    base = update_base_url()
+    if base:
+        try:
+            info = _info_from_update_json(_http_get_json(f"{base}/{UPDATE_JSON_ASSET_NAME}"))
+            if info is not None:
+                return info
+        except _FETCH_ERRORS as exc:
+            logger.warning("Feed local indisponible (%s)", exc)
+            return None
+
     repo = (repo or GITHUB_REPO).strip()
     if not repo or "/" not in repo:
         logger.warning("GITHUB_REPO non configuré — skip auto-update")
@@ -276,6 +341,9 @@ def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
 
 
 def installed_exe_path() -> Path:
+    override = dry_run_target_dir()
+    if override is not None:
+        return override / PORTABLE_ASSET_NAME
     if getattr(sys, "frozen", False):
         return Path(sys.executable)
     local = os.environ.get("LOCALAPPDATA", "")
@@ -284,14 +352,13 @@ def installed_exe_path() -> Path:
 
 def _inno_install_dir() -> Path | None:
     """Lit InstallLocation depuis la clé de désinstallation Inno (si présente)."""
+    override = dry_run_target_dir()
+    if override is not None:
+        return override
     try:
         import winreg
 
-        key_path = (
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
-            r"\{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}_is1"
-        )
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INNO_UNINSTALL_SUBKEY) as key:
             value, _ = winreg.QueryValueEx(key, "InstallLocation")
         path = Path(str(value).strip().strip('"'))
         if path.is_dir():
@@ -309,18 +376,24 @@ def resolve_update_target() -> Path:
     return installed_exe_path()
 
 
+def resolve_install_dir() -> Path:
+    return resolve_update_target().parent
+
+
 def cleanup_old_staging(keep_version: str = "") -> None:
     """Purge les vieux dossiers de staging (garde la version courante si fournie)."""
     root = updates_dir()
+    keep_names = set()
+    if keep_version and _VERSION_SAFE_RE.match(keep_version):
+        keep_names.add(f"SlotKeeper-{keep_version}")
+        keep_names.add(f"prepared-{keep_version}")
     for child in root.iterdir():
         try:
             if not child.is_dir():
                 continue
-            if keep_version and child.name == f"SlotKeeper-{keep_version}":
+            if child.name in keep_names:
                 continue
-            if child.name.startswith("SlotKeeper-"):
-                import shutil
-
+            if child.name.startswith("SlotKeeper-") or child.name.startswith("prepared-"):
                 shutil.rmtree(child, ignore_errors=True)
             for partial in child.glob("*.partial") if child.is_dir() else []:
                 partial.unlink(missing_ok=True)
@@ -333,90 +406,178 @@ def cleanup_old_staging(keep_version: str = "") -> None:
             pass
 
 
-def _cmd_wait_lines(log: str, app_pid: int) -> list[str]:
-    # PowerShell : évite find.exe qui peut rester bloqué sur stdin si le pipe casse
-    # (DETACHED_PROCESS / console) — symptômes : fenêtre noire « find "PID" ».
-    wait_pid = (
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
-        f'"$d=(Get-Date).AddSeconds(60); '
-        f'while ((Get-Date) -lt $d -and (Get-Process -Id {app_pid} -EA SilentlyContinue)) '
-        f'{{ Start-Sleep -Seconds 1 }}; '
-        f'if (Get-Process -Id {app_pid} -EA SilentlyContinue) {{ Stop-Process -Id {app_pid} -Force }}"'
+def _extract_zip_to_prepared(zip_path: Path, prepared: Path) -> Path:
+    """Extrait le zip onedir dans prepared/ et retourne la racine contenant SlotKeeper.exe."""
+    if prepared.exists():
+        shutil.rmtree(prepared, ignore_errors=True)
+    prepared.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(prepared)
+
+    direct = prepared / PORTABLE_ASSET_NAME
+    if direct.is_file():
+        return prepared
+    nested = prepared / "SlotKeeper" / PORTABLE_ASSET_NAME
+    if nested.is_file():
+        return prepared / "SlotKeeper"
+    for candidate in prepared.rglob(PORTABLE_ASSET_NAME):
+        if candidate.is_file():
+            return candidate.parent
+    raise RuntimeError("Archive portable invalide : SlotKeeper.exe introuvable.")
+
+
+def write_pending_update(info: UpdateInfo, script: Path) -> None:
+    payload = {
+        "latest_version": info.latest_version,
+        "script": str(script),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    pending_update_path().write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def clear_pending_update() -> None:
+    try:
+        pending_update_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def load_pending_update() -> dict[str, Any] | None:
+    path = pending_update_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def mark_just_updated() -> None:
+    just_updated_marker_path().write_text(
+        datetime.now().isoformat(timespec="seconds"),
+        encoding="utf-8",
     )
-    wait_all = (
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
-        '"$d=(Get-Date).AddSeconds(60); '
-        "while ((Get-Date) -lt $d -and (Get-Process -Name 'SlotKeeper' -EA SilentlyContinue)) "
-        '{ Start-Sleep -Seconds 1 }"'
+
+
+def consume_just_updated(*, max_age_seconds: float = 30.0) -> bool:
+    """True si une MAJ vient d'être appliquée (skip check update immédiat)."""
+    path = just_updated_marker_path()
+    if not path.is_file():
+        return False
+    try:
+        age = datetime.now().timestamp() - path.stat().st_mtime
+        path.unlink(missing_ok=True)
+        return age <= max_age_seconds
+    except OSError:
+        return False
+
+
+def _cmd_wait_lines(log: str, app_pid: int) -> list[str]:
+    # Poll court (Velopack-style --waitPid). PowerShell TOUJOURS Hidden — jamais de terminal.
+    wait_pid = (
+        "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "
+        f"\"$d=(Get-Date).AddSeconds(8); "
+        f"while ((Get-Date) -lt $d -and (Get-Process -Id {app_pid} -EA SilentlyContinue)) "
+        f"{{ Start-Sleep -Milliseconds 200 }}; "
+        f"if (Get-Process -Id {app_pid} -EA SilentlyContinue) {{ Stop-Process -Id {app_pid} -Force }}; "
+        f"$d2=(Get-Date).AddSeconds(5); "
+        "while ((Get-Date) -lt $d2 -and (Get-Process -Name 'SlotKeeper' -EA SilentlyContinue)) "
+        '{ Start-Sleep -Milliseconds 200 }; '
+        "Get-Process -Name 'SlotKeeper' -EA SilentlyContinue | Stop-Process -Force\""
     )
     return [
         wait_pid,
         f'echo [%date% %time%] pid gone>>"{log}"',
-        wait_all,
-        f'echo [%date% %time%] no SlotKeeper.exe>>"{log}"',
-        "timeout /t 5 /nobreak >nul",
+    ]
+
+
+def _cmd_arp_lines(log: str, new_version: str, install_dir: str) -> list[str]:
+    install_date = datetime.now().strftime("%Y%m%d")
+    return [
+        f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{new_version}" /f >nul 2>&1',
+        f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayName /t REG_SZ /d "SlotKeeper" /f >nul 2>&1',
+        f'reg add "{INNO_UNINSTALL_KEY}" /v InstallDate /t REG_SZ /d "{install_date}" /f >nul 2>&1',
+        f'reg add "{INNO_UNINSTALL_KEY}" /v InstallLocation /t REG_SZ /d "{install_dir}" /f >nul 2>&1',
+        f'echo [%date% %time%] arp DisplayVersion={new_version}>>"{log}"',
+    ]
+
+
+def _cmd_fast_path_lines(log: str, prepared: str, install_dir: str, new_version: str) -> list[str]:
+    # Mirror prepared → install (fichiers déjà extraits à chaud).
+    return [
+        f'if not exist "{prepared}\\{PORTABLE_ASSET_NAME}" (',
+        f'  echo prepared missing>>"{log}"',
+        "  goto fallback_setup",
+        ")",
+        f'if not exist "{install_dir}" mkdir "{install_dir}"',
+        (
+            f'robocopy "{prepared}" "{install_dir}" /E /IS /IT /R:1 /W:1 '
+            f'/NFL /NDL /NJH /NJS /NP >nul'
+        ),
+        "set RC=%ERRORLEVEL%",
+        f'echo [%date% %time%] robocopy rc=%RC%>>"{log}"',
+        "if %RC% GEQ 8 (",
+        f'  echo fast path failed>>"{log}"',
+        "  goto fallback_setup",
+        ")",
+        *_cmd_arp_lines(log, new_version, install_dir),
+        f'echo [%date% %time%] fast path ok>>"{log}"',
+        "goto relaunch",
     ]
 
 
 def _cmd_setup_lines(log: str, setup: str, install_dir: str) -> list[str]:
     return [
+        ":fallback_setup",
         f'if not exist "{setup}" (',
         f'  echo setup missing>>"{log}"',
-        _GOTO_RELAUNCH,
+        "  goto relaunch",
         ")",
         (
-            f'"{setup}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
+            f'"{setup}" /VERYSILENT /SP- /SUPPRESSMSGBOXES /NORESTART '
             f'/DIR="{install_dir}" /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS'
         ),
         "set SETUP_RC=%ERRORLEVEL%",
         f'echo [%date% %time%] setup rc=%SETUP_RC%>>"{log}"',
         "if not %SETUP_RC%==0 (",
         f'  echo setup failed — relaunch old>>"{log}"',
-        _GOTO_RELAUNCH,
         ")",
-        "timeout /t 2 /nobreak >nul",
     ]
 
 
-def _cmd_portable_lines(
-    log: str,
-    staged: str,
-    target: str,
-    backup: str,
-    new_version: str,
-) -> list[str]:
-    lines = [
-        f'if not exist "{staged}" (',
-        f'  echo staged exe missing>>"{log}"',
-        _GOTO_RELAUNCH,
-        ")",
-        f'if exist "{target}" move /Y "{target}" "{backup}" >nul',
-        f'copy /Y "{staged}" "{target}" >nul',
-        "if errorlevel 1 (",
-        f'  echo copy failed — restore bak>>"{log}"',
-        f'  if exist "{backup}" move /Y "{backup}" "{target}" >nul',
-        _GOTO_RELAUNCH,
-        ")",
-        f'if exist "{backup}" del /F /Q "{backup}" >nul 2>&1',
-        f'echo [%date% %time%] exe replaced>>"{log}"',
-    ]
-    if new_version:
-        lines += [
-            f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{new_version}" /f >nul 2>&1',
-            f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayName /t REG_SZ /d "SlotKeeper" /f >nul 2>&1',
-        ]
-    return lines
+def _dev_pythonw() -> Path:
+    """Interpréteur sans console pour relance en mode test local."""
+    exe = Path(sys.executable)
+    for name in ("pythonw.exe", "pythonw"):
+        candidate = exe.with_name(name)
+        if candidate.is_file():
+            return candidate
+    return exe
+
+
+def _relaunch_start_line(target: str) -> str:
+    """Commande de relance : exe windowed installé, ou pythonw main.py en test local."""
+    custom = os.environ.get("SLOTKEEPER_UPDATE_RELAUNCH_CMD", "").strip()
+    if custom:
+        return f"start \"\" {custom}"
+    if not is_frozen() and allow_update_in_dev():
+        main_py = Path(__file__).resolve().parent.parent / "main.py"
+        # pythonw = pas de fenêtre terminal (contrairement à python.exe)
+        return f'start "" "{_dev_pythonw()}" "{main_py}"'
+    # Build --windowed : start de l'exe n'ouvre pas de console
+    return f'start "" "{target}"'
 
 
 def _cmd_relaunch_lines(log: str, target: str) -> list[str]:
-    return [
+    marker = str(just_updated_marker_path())
+    lines = [
         ":relaunch",
         f'if not exist "{target}" (',
         f'  echo target missing>>"{log}"',
         "  endlocal",
         "  exit /b 5",
         ")",
-        "timeout /t 2 /nobreak >nul",
         "set PYINSTALLER_RESET_ENVIRONMENT=1",
         'set "_PYI_APPLICATION_HOME_DIR="',
         'set "_PYI_ARCHIVE_FILE="',
@@ -424,21 +585,41 @@ def _cmd_relaunch_lines(log: str, target: str) -> list[str]:
         'set "_PYI_SPLASH_IPC="',
         'set "_MEIPASS="',
         'set "_MEIPASS2="',
-        f'start "" "{target}"',
+    ]
+    # Repasse les overrides de test au process relancé (sinon le feed local disparaît)
+    for key in (
+        "SLOTKEEPER_UPDATE_BASE_URL",
+        "SLOTKEEPER_ALLOW_UPDATE_IN_DEV",
+        "SLOTKEEPER_UPDATE_ALLOW_SMALL",
+        "SLOTKEEPER_UPDATE_TARGET_DIR",
+        "SLOTKEEPER_GITHUB_REPO",
+    ):
+        val = os.environ.get(key, "").strip()
+        if val:
+            # Échappe les % pour cmd
+            safe = val.replace("%", "%%")
+            lines.append(f'set "{key}={safe}"')
+    lines += [
+        f'echo %date% %time%>"{marker}"',
+        _relaunch_start_line(target),
         f'echo [%date% %time%] relaunched>>"{log}"',
         "endlocal",
     ]
+    return lines
 
 
 def _write_apply_script(
     *,
-    staged_exe: Path | None,
+    prepared_dir: Path | None,
     staged_setup: Path | None,
     target_exe: Path,
     app_pid: int,
     new_version: str = "",
 ) -> Path:
-    """Helper externe : attend la fermeture → installe (Inno) ou swap → relance une fois."""
+    """Helper externe : attend la fermeture → fast-path mirror (ou Inno) → relance une fois."""
+    if new_version and not _VERSION_SAFE_RE.match(new_version):
+        raise ValueError(f"Version unsafe pour script : {new_version!r}")
+
     script = updates_dir() / "apply_update.cmd"
     log = update_log_path()
     target = str(target_exe)
@@ -447,23 +628,27 @@ def _write_apply_script(
         "@echo off",
         "setlocal EnableExtensions",
         f'echo [%date% %time%] apply_update start pid={app_pid}>"{log}"',
-        f'echo staged_exe={staged_exe or ""}>>"{log}"',
+        f'echo prepared={prepared_dir or ""}>>"{log}"',
         f'echo staged_setup={staged_setup or ""}>>"{log}"',
         f'echo target={target}>>"{log}"',
         *_cmd_wait_lines(log, app_pid),
     ]
-    if staged_setup is not None:
-        lines += _cmd_setup_lines(log, str(staged_setup), install_dir)
-    elif staged_exe is not None:
-        lines += _cmd_portable_lines(
-            log,
-            str(staged_exe),
-            target,
-            str(target_exe.with_suffix(".exe.bak")),
-            new_version,
-        )
+    if prepared_dir is not None:
+        lines += _cmd_fast_path_lines(log, str(prepared_dir), install_dir, new_version)
+        if staged_setup is not None:
+            lines += _cmd_setup_lines(log, str(staged_setup), install_dir)
+        else:
+            lines += [
+                ":fallback_setup",
+                f'echo no setup fallback>>"{log}"',
+            ]
+    elif staged_setup is not None:
+        lines += [
+            ":fallback_setup",
+            *_cmd_setup_lines(log, str(staged_setup), install_dir)[1:],
+        ]
     else:
-        lines += [f'echo nothing to apply>>"{log}"', "goto relaunch"]
+        lines += [f'echo nothing to apply>>"{log}"']
     lines += _cmd_relaunch_lines(log, target)
     text = "\r\n".join(lines) + "\r\n"
     try:
@@ -473,12 +658,43 @@ def _write_apply_script(
     return script
 
 
+def _write_hidden_launcher(script: Path) -> Path:
+    """VBS : lance le .cmd avec fenêtre 0 (aucun terminal visible)."""
+    vbs = updates_dir() / "apply_update_launch.vbs"
+    script_s = str(script).replace('"', "")
+    # sh.Run cmd, 0, False → style 0 = hidden
+    content = (
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        f'sh.Run "cmd.exe /c ""{script_s}""", 0, False\r\n'
+    )
+    vbs.write_text(content, encoding="ascii", errors="replace")
+    return vbs
+
+
 def spawn_apply_helper(script: Path) -> None:
-    """Démarre le helper hors du Job Object, sans env _PYI_* (relance propre)."""
+    """Démarre le helper hors du Job Object, sans env _PYI_*, sans fenêtre console."""
     script_s = str(script)
     env = _clean_spawn_env()
-    # Pas de DETACHED_PROCESS : casse les pipes stdin de find/tasklist dans le .cmd
     flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP | _CREATE_BREAKAWAY_FROM_JOB
+
+    # 1) VBS + wscript : chemin le plus fiable pour zéro UI console
+    try:
+        vbs = _write_hidden_launcher(script)
+        subprocess.Popen(
+            ["wscript.exe", "//B", "//Nologo", str(vbs)],
+            creationflags=flags,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=str(script.parent),
+        )
+        logger.info("apply_update via wscript (hidden)")
+        return
+    except OSError as exc:
+        logger.warning("wscript hidden launch failed: %s — Popen fallback", exc)
+
     try:
         subprocess.Popen(
             ["cmd.exe", "/c", script_s],
@@ -490,29 +706,18 @@ def spawn_apply_helper(script: Path) -> None:
             env=env,
             cwd=str(script.parent),
         )
-        logger.info("apply_update via Popen (env cleaned)")
+        logger.info("apply_update via Popen CREATE_NO_WINDOW")
         return
     except OSError as exc:
-        logger.warning("Popen breakaway failed: %s — explorer fallback", exc)
-
-    # Fallback : explorer lance hors du Job Object parent
-    try:
-        subprocess.Popen(
-            ["explorer.exe", script_s],
-            close_fds=True,
-            env=env,
-        )
-        logger.info("apply_update via explorer.exe")
-        return
-    except OSError as exc:
-        logger.warning("explorer fallback failed: %s", exc)
+        logger.warning("Popen breakaway failed: %s", exc)
 
     try:
         import ctypes
 
+        # SW_HIDE = 0
         rc = int(ctypes.windll.shell32.ShellExecuteW(None, "open", script_s, None, None, 0))
         if rc > 32:
-            logger.info("apply_update via ShellExecuteW rc=%s", rc)
+            logger.info("apply_update via ShellExecuteW SW_HIDE rc=%s", rc)
             return
         raise RuntimeError(f"ShellExecuteW a échoué (code {rc})")
     except Exception as exc:  # noqa: BLE001
@@ -522,6 +727,7 @@ def spawn_apply_helper(script: Path) -> None:
 def handoff_and_quit(script: Path) -> None:
     """Lance le helper (le quit UI est géré par l'appelant)."""
     spawn_apply_helper(script)
+    clear_pending_update()
     logger.info("Handoff OK — helper démarré")
 
 
@@ -536,7 +742,7 @@ class UpdateCheckWorker(QThread):
 
     def run(self) -> None:
         try:
-            if not is_frozen():
+            if not updates_allowed():
                 self.up_to_date.emit(APP_VERSION)
                 return
             cleanup_old_staging(keep_version=APP_VERSION)
@@ -553,7 +759,7 @@ class UpdateCheckWorker(QThread):
 
 
 class UpdatePrepareWorker(QThread):
-    """Télécharge la MAJ pendant que l'app reste ouverte (phase « préparation »)."""
+    """Télécharge + extrait la MAJ pendant que l'app reste ouverte (prepare à chaud)."""
 
     progress = Signal(int, int)  # bytes_done, bytes_total
     status = Signal(str)
@@ -571,7 +777,7 @@ class UpdatePrepareWorker(QThread):
         *,
         label: str,
         sha256: str,
-        min_size: bool = True,
+        min_size: int = 1_000_000,
     ) -> Path:
         self.status.emit(label)
         _http_download(
@@ -581,50 +787,78 @@ class UpdatePrepareWorker(QThread):
             expected_sha256=sha256,
             should_abort=self.isInterruptionRequested,
         )
-        if min_size and dest.stat().st_size < 1_000_000:
-            raise RuntimeError(f"Fichier téléchargé invalide (trop petit) : {dest.name}")
+        if min_size > 0 and dest.stat().st_size < min_size:
+            # En mode test local, autoriser des faux assets plus petits via env
+            if os.environ.get("SLOTKEEPER_UPDATE_ALLOW_SMALL", "").strip() not in (
+                "1",
+                "true",
+                "yes",
+            ):
+                raise RuntimeError(f"Fichier téléchargé invalide (trop petit) : {dest.name}")
         return dest
 
     def _stage_assets(self, staging: Path) -> tuple[Path | None, Path | None]:
-        prefer_setup = bool(self.info.installer_url) and (
-            _inno_install_dir() is not None or getattr(sys, "frozen", False)
-        )
-        if prefer_setup and self.info.installer_url:
-            setup = self._download_asset(
-                self.info.installer_url,
-                staging / INSTALLER_ASSET_NAME,
-                label="Téléchargement de l'installateur…",
-                sha256=self.info.installer_sha256,
-            )
-            return None, setup
+        """Retourne (prepared_dir, staged_setup). Prefer zip portable pour fast-path."""
+        prepared: Path | None = None
+        setup: Path | None = None
+
         if self.info.portable_url:
-            exe = self._download_asset(
-                self.info.portable_url,
-                staging / PORTABLE_ASSET_NAME,
-                label="Téléchargement de SlotKeeper.exe…",
-                sha256=self.info.portable_sha256,
+            is_zip = self.info.portable_url.lower().endswith(".zip") or (
+                PORTABLE_ZIP_ASSET_NAME.lower() in self.info.portable_url.lower()
             )
-            return exe, None
-        if self.info.installer_url:
+            if is_zip:
+                zip_path = staging / PORTABLE_ZIP_ASSET_NAME
+                self._download_asset(
+                    self.info.portable_url,
+                    zip_path,
+                    label="Téléchargement du package…",
+                    sha256=self.info.portable_sha256,
+                )
+                if self.isInterruptionRequested():
+                    raise RuntimeError("Téléchargement annulé.")
+                self.status.emit("Extraction du package…")
+                prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
+                prepared = _extract_zip_to_prepared(zip_path, prepared_root)
+            else:
+                exe = self._download_asset(
+                    self.info.portable_url,
+                    staging / PORTABLE_ASSET_NAME,
+                    label="Téléchargement de SlotKeeper.exe…",
+                    sha256=self.info.portable_sha256,
+                )
+                prepared_root = staging.parent / f"prepared-{self.info.latest_version}"
+                if prepared_root.exists():
+                    shutil.rmtree(prepared_root, ignore_errors=True)
+                prepared_root.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(exe, prepared_root / PORTABLE_ASSET_NAME)
+                prepared = prepared_root
+
+        if self.info.installer_url and prepared is None:
+            # Pas de zip : fallback download setup only
             setup = self._download_asset(
                 self.info.installer_url,
                 staging / INSTALLER_ASSET_NAME,
                 label="Téléchargement de l'installateur…",
                 sha256=self.info.installer_sha256,
             )
-            return None, setup
-        raise RuntimeError("Aucun URL de mise à jour disponible.")
+        # Si le zip est déjà prêt, on ne télécharge pas le setup (évite 404 / temps perdu)
+
+        if prepared is None and setup is None:
+            raise RuntimeError("Aucun URL de mise à jour disponible.")
+        return prepared, setup
 
     def run(self) -> None:
         try:
+            if not is_valid_version(self.info.latest_version):
+                raise RuntimeError(f"Version distante invalide : {self.info.latest_version}")
             staging = updates_dir() / f"SlotKeeper-{self.info.latest_version}"
             staging.mkdir(parents=True, exist_ok=True)
-            staged_exe, staged_setup = self._stage_assets(staging)
+            prepared, staged_setup = self._stage_assets(staging)
             if self.isInterruptionRequested():
                 raise RuntimeError("Téléchargement annulé.")
             self.status.emit("Préparation du redémarrage…")
             script = _write_apply_script(
-                staged_exe=staged_exe,
+                prepared_dir=prepared,
                 staged_setup=staged_setup,
                 target_exe=resolve_update_target(),
                 app_pid=os.getpid(),
@@ -659,12 +893,12 @@ class UpdatePrepareDialog(QDialog):
         root.addWidget(self.status)
 
         self.bar = QProgressBar()
-        self.bar.setRange(0, 0)  # indéterminé jusqu'au Content-Length
+        self.bar.setRange(0, 0)
         root.addWidget(self.bar)
 
         hint = QLabel(
-            "L'application restera ouverte pendant le téléchargement.\n"
-            "Quand tout sera prêt, elle se fermera puis se rouvrira à jour."
+            "L'application restera ouverte pendant le téléchargement et la préparation.\n"
+            "Quand tout sera prêt, elle se fermera brièvement puis se rouvrira à jour."
         )
         hint.setObjectName("mutedLabel")
         hint.setWordWrap(True)
@@ -711,17 +945,17 @@ class UpdatePrepareDialog(QDialog):
     def reject(self) -> None:
         if self._worker.isRunning():
             self._worker.requestInterruption()
-            # Le worker urllib n'est pas interruptible finement — on laisse finir ou on ferme
         super().reject()
 
 
 def prompt_and_prepare_update(parent: QWidget | None, info: UpdateInfo) -> Path | None:
     """Demande confirmation, prépare la MAJ, retourne le script d'apply ou None."""
-    if not is_frozen():
+    if not updates_allowed():
         QMessageBox.information(
             parent,
             "Mise à jour",
-            "Les mises à jour automatiques ne s'appliquent qu'à la version installée (.exe).",
+            "Les mises à jour automatiques ne s'appliquent qu'à la version installée (.exe).\n"
+            "Pour tester en développement : SLOTKEEPER_ALLOW_UPDATE_IN_DEV=1",
         )
         return None
     changelog = info.description.strip() or "Une nouvelle version est disponible."
@@ -735,7 +969,7 @@ def prompt_and_prepare_update(parent: QWidget | None, info: UpdateInfo) -> Path 
         f"(version actuelle : {APP_VERSION}).\n\n"
         f"{changelog}\n\n"
         "Préparer la mise à jour maintenant ?\n"
-        "Quand elle sera prête, SlotKeeper se fermera puis se rouvrira à jour.",
+        "Quand elle sera prête, SlotKeeper se fermera brièvement puis se rouvrira à jour.",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.Yes,
     )
@@ -747,6 +981,11 @@ def prompt_and_prepare_update(parent: QWidget | None, info: UpdateInfo) -> Path 
     if dialog.exec() != QDialog.DialogCode.Accepted or dialog.script_path is None:
         return None
     return dialog.script_path
+
+
+def defer_prepared_update(info: UpdateInfo, script: Path) -> None:
+    """Enregistre une MAJ à appliquer au prochain démarrage."""
+    write_pending_update(info, script)
 
 
 def is_frozen() -> bool:
