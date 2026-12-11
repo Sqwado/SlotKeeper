@@ -75,6 +75,7 @@
   "main.empty_linked": "No linked games. Add one or configure a Cloud game.",
   "main.empty_cloud": "All Cloud games are already linked, or the catalog is empty.",
   "main.sync": "Sync",
+  "main.edit": "Edit",
   "main.remove": "Remove",
   "main.configure_pc": "Set up on this PC",
   "main.settings_saved": "Settings saved.",

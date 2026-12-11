@@ -59,7 +59,7 @@ if not defined ISCC goto :no_iscc
 
 echo(
 echo Building installer with Inno Setup...
-"%ISCC%" /DMyAppVersion=1.0.16 "installer\SlotKeeper.iss"
+"%ISCC%" /DMyAppVersion=1.0.17 "installer\SlotKeeper.iss"
 if errorlevel 1 goto :installer_fail
 echo Installer: dist\SlotKeeper_setup.exe
 goto :done
@@ -78,7 +78,7 @@ exit /b 1
 :no_iscc
 echo(
 echo Inno Setup not found - skipped installer.
-echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.16 installer\SlotKeeper.iss
+echo Install Inno Setup 6, then: ISCC /DMyAppVersion=1.0.17 installer\SlotKeeper.iss
 goto :done
 
 :done

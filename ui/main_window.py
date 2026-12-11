@@ -44,6 +44,7 @@ from core.workers import (
     LinkCloudGameWorker,
     PublishGameWorker,
     SyncActionWorker,
+    UpdateGameWorker,
 )
 from ui.conflict_dialog import ConflictDialog
 from ui.game_dialog import GameDialog
@@ -784,6 +785,7 @@ class MainWindow(QMainWindow):
             name = catalog_games.get(game_id, {}).get("name") or game_id
             actions = [
                 (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
+                (tr("main.edit"), "", lambda gid=game_id: self._edit_game(gid)),
                 (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
             ]
             primary = str(info.get("local_save_path", "") or "")
@@ -903,6 +905,54 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Jeu publié : {game_id}")
         self.tray.showMessage("SlotKeeper", f"Jeu ajouté : {game_id}", QSystemTrayIcon.MessageIcon.Information, 2000)
         self.refresh_from_cloud(auto_conflicts=False)
+
+    def _edit_game(self, game_id: str) -> None:
+        """Modifie un jeu lié : exe, save principale, miroirs (+ catalogue Cloud)."""
+        if not game_id or not isinstance(game_id, str):
+            return
+        game = self.config.get_game(game_id)
+        if not game:
+            return
+        if not self._begin_modal("edit_game"):
+            return
+        try:
+            catalog_info = self.catalog.get("games", {}).get(game_id, {})
+            dialog = GameDialog(
+                self,
+                name=str(catalog_info.get("name") or game_id),
+                exe_path=str(game.get("exe_path") or ""),
+                save_path=str(game.get("local_save_path") or ""),
+                save_mirrors=ConfigManager.game_save_mirrors(game),
+                edit_mode=True,
+            )
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            data = dialog.result_data(game_id=game_id)
+            self.statusBar().showMessage(f"Mise à jour de {game_id}…")
+            worker = UpdateGameWorker(
+                config=self.config,
+                game_id=game_id,
+                name=data["name"],
+                exe_path=data["exe_path"],
+                local_save_path=data["local_save_path"],
+                local_save_mirrors=data.get("local_save_mirrors") or [],
+                update_catalog=self._can_connect(),
+                realign_mirrors=True,
+            )
+            self._keep_worker(worker)
+            worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+            worker.finished_ok.connect(self._on_edit_ok)
+            worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
+            worker.start()
+        finally:
+            self._end_modal("edit_game")
+
+    def _on_edit_ok(self, game_id: str) -> None:
+        self.statusBar().showMessage(f"Jeu mis à jour : {game_id}")
+        self._update_watcher_games()
+        self._render_lists()
+        if self._can_connect():
+            self.refresh_from_cloud(auto_conflicts=False)
 
     def _link_cloud_game(self, game_id: str, game_info: dict[str, Any]) -> None:
         if not self._begin_modal("link_cloud"):

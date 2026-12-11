@@ -2,6 +2,22 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.17 — 2026-12-11
+
+### Summary
+
+> - Édition d’un jeu déjà lié : chemins, miroirs et mise à jour catalogue.
+
+### New
+
+#### UI
+- Bouton **Modifier** sur les jeux liés (exe, save principale, miroirs)
+- Alignement des miroirs + sync catalogue Cloud à l’enregistrement
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.16, ou installez `SlotKeeper_setup.exe` 1.0.17
+
 ## 1.0.16 — 2026-12-11
 
 ### Summary

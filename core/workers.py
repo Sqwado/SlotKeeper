@@ -204,6 +204,90 @@ class SyncActionWorker(QThread):
             sftp.disconnect()
 
 
+class UpdateGameWorker(QThread):
+    """Met à jour un jeu déjà lié (chemins locaux + entrée catalogue)."""
+
+    finished_ok = Signal(str)
+    finished_error = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        game_id: str,
+        name: str,
+        exe_path: str,
+        local_save_path: str,
+        local_save_mirrors: list[str] | None = None,
+        *,
+        update_catalog: bool = True,
+        realign_mirrors: bool = True,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+        self.name = name
+        self.exe_path = exe_path
+        self.local_save_path = local_save_path
+        self.local_save_mirrors = list(local_save_mirrors or [])
+        self.update_catalog = update_catalog
+        self.realign_mirrors = realign_mirrors
+
+    def run(self) -> None:
+        from pathlib import Path
+
+        sftp = SftpService()
+        try:
+            template, is_single = CatalogService.build_template_from_local(self.local_save_path)
+            username = self.config.active_user
+            self.progress.emit("Enregistrement local…")
+            self.config.upsert_game(
+                game_id=self.game_id,
+                exe_path=self.exe_path,
+                local_save_path=self.local_save_path,
+                user=username,
+                local_save_mirrors=self.local_save_mirrors,
+            )
+
+            if self.realign_mirrors and self.local_save_mirrors:
+                self.progress.emit("Alignement des miroirs…")
+                from core.sync_engine import pick_newest_local_save
+
+                paths = [self.local_save_path, *self.local_save_mirrors]
+                newest, meta = pick_newest_local_save(paths)
+                source = newest if meta.exists and newest else self.local_save_path
+                SyncEngine.sync_all_local_copies(
+                    source,
+                    paths,
+                    is_single_file=is_single,
+                    keep_local_backup=bool(
+                        self.config.app_settings.get("keep_local_backup", True)
+                    ),
+                )
+
+            if not self.update_catalog:
+                self.finished_ok.emit(self.game_id)
+                return
+
+            info = connection_info_from_config(self.config)
+            self.progress.emit("Mise à jour du catalogue Cloud…")
+            sftp.connect(info)
+            CatalogService(sftp).upsert_game_entry(
+                username=username,
+                game_id=self.game_id,
+                name=self.name,
+                exe_name=Path(self.exe_path).name,
+                save_template_path=template,
+                is_single_file=is_single,
+                machine_name=self.config.machine_name,
+            )
+            self.finished_ok.emit(self.game_id)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+        finally:
+            sftp.disconnect()
+
+
 class PublishGameWorker(QThread):
     """Publie un nouveau jeu dans le catalogue et upload optionnel."""
 

@@ -75,6 +75,7 @@
   "main.empty_linked": "Aucun jeu lié. Ajoutez-en un ou configurez un jeu Cloud.",
   "main.empty_cloud": "Tous les jeux Cloud sont déjà liés, ou le catalogue est vide.",
   "main.sync": "Synchroniser",
+  "main.edit": "Modifier",
   "main.remove": "Retirer",
   "main.configure_pc": "Configurer sur ce PC",
   "main.settings_saved": "Paramètres enregistrés.",

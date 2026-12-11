@@ -211,13 +211,19 @@ class GameDialog(QDialog):
                 return
         self.accept()
 
-    def result_data(self, existing_ids: set[str] | list[str] | None = None) -> dict:
+    def result_data(
+        self,
+        existing_ids: set[str] | list[str] | None = None,
+        *,
+        game_id: str | None = None,
+    ) -> dict:
         name = self.name_edit.text().strip()
         exe_path = self.exe_edit.text().strip()
         save_path = self.save_edit.text().strip()
+        resolved_id = (game_id or "").strip() or unique_game_id(name, existing_ids or [])
         return {
             "name": name,
-            "game_id": unique_game_id(name, existing_ids or []),
+            "game_id": resolved_id,
             "exe_path": exe_path,
             "local_save_path": save_path,
             "local_save_mirrors": ConfigManager.normalize_save_mirrors(
