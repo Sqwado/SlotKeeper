@@ -2,6 +2,24 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.6 — 2026-12-11
+
+### Summary
+
+> - Correctif auto-update : plus de crash `Failed to load Python DLL` (`_MEI*/python313.dll`) après MAJ.
+
+### Fixed
+
+#### Updates
+- Une seule relance après setup (plus de double start Inno + script)
+- `/NORESTARTAPPLICATIONS` + attente qu’aucun `SlotKeeper.exe` ne reste
+- Relance uniquement si le setup a réussi (`ERRORLEVEL`)
+
+### Install
+
+1. Si vous voyez l’erreur Python DLL : lancez **une fois** `SlotKeeper_setup.exe` à la main depuis cette Release
+2. Les MAJ suivantes pourront se faire in-app
+
 ## 1.0.5 — 2026-12-11
 
 ### Summary

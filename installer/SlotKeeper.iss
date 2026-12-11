@@ -6,7 +6,7 @@
 ; Le .ico doit contenir au moins 16, 32, 48, 64, 256 (recommandation officielle).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.5"
+  #define MyAppVersion "1.0.6"
 #endif
 
 #define MyAppName "SlotKeeper"
@@ -38,7 +38,8 @@ SolidCompression=yes
 WizardStyle=modern
 RestartIfNeededByRun=true
 CloseApplications=force
-RestartApplications=yes
+; non : l'auto-update relance explicitement (évite double start / crash _MEI)
+RestartApplications=no
 DisableFinishedPage=no
 DisableWelcomePage=yes
 VersionInfoVersion={#MyAppVersion}
@@ -67,7 +68,6 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotKeeper"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-; UI interactive : case à cocher en fin d'install
+; Install interactive uniquement. En /VERYSILENT la relance est faite par
+; core/updater.py (une seule fois) — double start = crash PyInstaller _MEI / python313.dll.
 Filename: "{app}\{#MyAppExeName}"; Description: "Lancer SlotKeeper"; Flags: nowait postinstall; Check: not WizardSilent
-; MAJ silencieuse (/VERYSILENT) : relance obligatoire (postinstall seul ne suffit pas toujours)
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifdoesntexist; Check: WizardSilent

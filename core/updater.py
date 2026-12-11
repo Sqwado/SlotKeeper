@@ -155,36 +155,58 @@ def _installed_exe_path() -> Path:
 
 
 def _write_update_script(setup_path: Path, exe_path: Path, app_pid: int) -> Path:
-    """Script cmd : attend la fin de l'app, lance Inno, relance SlotKeeper."""
+    """Script cmd : attend la fin de l'app, lance Inno, relance SlotKeeper une seule fois.
+
+    Important : un seul `start` après setup OK. Un double lancement (Inno [Run]
+    + ce script) fait planter le bootloader onefile (_MEI*/python313.dll introuvable).
+    """
     temp = Path(tempfile.gettempdir())
     script = temp / "slotkeeper_update.cmd"
     log = temp / "slotkeeper_update.log"
-    # Chemins quotés pour cmd ; pas de caractères spéciaux dans le log path typique
     lines = [
         "@echo off",
-        "setlocal",
+        "setlocal EnableExtensions",
         f'echo [%date% %time%] update start pid={app_pid} > "{log}"',
         f'echo setup={setup_path} >> "{log}"',
         f'echo exe={exe_path} >> "{log}"',
-        ":wait_app",
+        # 1) Attendre la sortie du process qui a lancé la MAJ
+        ":wait_pid",
         f'tasklist /FI "PID eq {app_pid}" 2>nul | find "{app_pid}" >nul',
         "if not errorlevel 1 (",
         "  timeout /t 1 /nobreak >nul",
-        "  goto wait_app",
+        "  goto wait_pid",
         ")",
-        f'echo [%date% %time%] app exited >> "{log}"',
+        f'echo [%date% %time%] pid exited >> "{log}"',
+        # 2) S'assurer qu'aucune autre instance SlotKeeper ne tourne (tray, double start)
+        ":wait_all",
+        'tasklist /FI "IMAGENAME eq SlotKeeper.exe" 2>nul | find /I "SlotKeeper.exe" >nul',
+        "if not errorlevel 1 (",
+        "  timeout /t 1 /nobreak >nul",
+        "  goto wait_all",
+        ")",
+        f'echo [%date% %time%] no SlotKeeper.exe left >> "{log}"',
         "timeout /t 2 /nobreak >nul",
+        # 3) Install silencieuse — /NORESTARTAPPLICATIONS évite qu'Inno relance
+        #    l'exe en parallèle de ce script (double _MEI → python313.dll missing)
         (
             f'"{setup_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
-            f"/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS"
+            f"/CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS"
         ),
-        f'echo [%date% %time%] setup exit=%ERRORLEVEL% >> "{log}"',
-        f'if exist "{exe_path}" (',
-        f'  start "" "{exe_path}"',
-        f'  echo [%date% %time%] relaunched >> "{log}"',
-        ") else (",
-        f'  echo [%date% %time%] exe missing after setup >> "{log}"',
+        "set SETUP_RC=%ERRORLEVEL%",
+        f'echo [%date% %time%] setup exit=%SETUP_RC% >> "{log}"',
+        "if not %SETUP_RC%==0 (",
+        f'  echo setup failed — no relaunch >> "{log}"',
+        "  exit /b %SETUP_RC%",
         ")",
+        # 4) Laisser AV / handles se calmer avant le bootloader onefile
+        "timeout /t 4 /nobreak >nul",
+        f'if not exist "{exe_path}" (',
+        f'  echo exe missing after setup >> "{log}"',
+        "  exit /b 1",
+        ")",
+        # 5) Une seule relance
+        f'start "" "{exe_path}"',
+        f'echo [%date% %time%] relaunched once >> "{log}"',
         "endlocal",
     ]
     script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
