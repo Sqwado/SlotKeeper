@@ -1118,12 +1118,59 @@ class MainWindow(QMainWindow):
         self._render_lists()
         self.statusBar().showMessage(f"Jeu lancé : {self._game_display_name(game_id)}")
 
+    def _comparison_for_local_diverge(
+        self,
+        game_id: str,
+        variants: list,
+        newest_meta,
+        cloud: dict,
+    ) -> dict:
+        from core.sync_engine import format_mtime, format_size
+
+        comparison = dict(self.comparisons.get(game_id) or {})
+        comparison["local_variants"] = variants
+        if "local" not in comparison and newest_meta.exists:
+            comparison["local"] = newest_meta.to_dict()
+            comparison.setdefault(
+                "local_mtime_label", format_mtime(newest_meta.latest_mtime)
+            )
+            comparison.setdefault(
+                "local_size_label", format_size(newest_meta.total_size)
+            )
+        if "cloud" not in comparison:
+            comparison["cloud"] = cloud
+        return comparison
+
+    def _align_mirrors_after_close(
+        self,
+        game_id: str,
+        name: str,
+        newest_path: str,
+        all_paths: list[str],
+    ) -> None:
+        from core.sync_engine import SyncEngine
+
+        try:
+            catalog_flag = self.catalog.get("games", {}).get(game_id, {}).get(
+                "is_single_file"
+            )
+            SyncEngine.sync_all_local_copies(
+                newest_path,
+                all_paths,
+                is_single_file=bool(catalog_flag) if catalog_flag is not None else None,
+                keep_local_backup=bool(
+                    self.config.app_settings.get("keep_local_backup", True)
+                ),
+            )
+            self.statusBar().showMessage(
+                f"Jeu fermé : {name} — miroirs alignés (déjà sync Cloud)"
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, name, f"Alignement des miroirs impossible : {exc}")
+
     def _on_game_closed(self, game_id: str) -> None:
         from core.sync_engine import (
-            SyncEngine,
             collect_local_variants,
-            format_mtime,
-            format_size,
             locals_diverge,
             pick_newest_local_save,
         )
@@ -1145,20 +1192,10 @@ class MainWindow(QMainWindow):
             and newest_meta.content_sig == cloud_sig
         )
 
-        # Copies locales divergentes → choix explicite (quelle version garder)
         if locals_diverge(variants):
-            comparison = dict(self.comparisons.get(game_id) or {})
-            comparison["local_variants"] = variants
-            if "local" not in comparison and newest_meta.exists:
-                comparison["local"] = newest_meta.to_dict()
-                comparison.setdefault(
-                    "local_mtime_label", format_mtime(newest_meta.latest_mtime)
-                )
-                comparison.setdefault(
-                    "local_size_label", format_size(newest_meta.total_size)
-                )
-            if "cloud" not in comparison:
-                comparison["cloud"] = cloud
+            comparison = self._comparison_for_local_diverge(
+                game_id, variants, newest_meta, cloud
+            )
             self.statusBar().showMessage(f"Jeu fermé : {name} — copies locales différentes")
             self._resolve_conflict(game_id, comparison)
             return
@@ -1168,24 +1205,7 @@ class MainWindow(QMainWindow):
             return
 
         if local_matches_cloud and newest_path and len(all_paths) > 1:
-            # Cloud OK — aligne seulement les launchers entre eux (pas de re-upload)
-            try:
-                catalog_flag = self.catalog.get("games", {}).get(game_id, {}).get(
-                    "is_single_file"
-                )
-                SyncEngine.sync_all_local_copies(
-                    newest_path,
-                    all_paths,
-                    is_single_file=bool(catalog_flag) if catalog_flag is not None else None,
-                    keep_local_backup=bool(
-                        self.config.app_settings.get("keep_local_backup", True)
-                    ),
-                )
-                self.statusBar().showMessage(
-                    f"Jeu fermé : {name} — miroirs alignés (déjà sync Cloud)"
-                )
-            except OSError as exc:
-                QMessageBox.warning(self, name, f"Alignement des miroirs impossible : {exc}")
+            self._align_mirrors_after_close(game_id, name, newest_path, all_paths)
             return
 
         self.statusBar().showMessage(f"Jeu fermé — sync Cloud + miroirs : {name}")

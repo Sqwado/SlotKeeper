@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 
 from core.sync_engine import SyncDecision, format_mtime, format_size, locals_diverge
 
+_NO_SAVE_LABEL = "Aucune sauvegarde"
+
 
 def _side_summary(comparison: dict[str, Any], side: str) -> dict[str, Any]:
     data = comparison.get(side, {})
@@ -94,6 +96,63 @@ class ConflictDialog(QDialog):
         hint.setAccessibleName(hint.text())
         root.addWidget(hint)
 
+    @staticmethod
+    def _newest_variant_index(variants: list[dict[str, Any]]) -> int:
+        best_idx = -1
+        best_mtime = -1.0
+        for i, variant in enumerate(variants):
+            if not variant.get("exists"):
+                continue
+            mtime = float(variant.get("latest_mtime") or 0)
+            if mtime >= best_mtime:
+                best_mtime = mtime
+                best_idx = i
+        return best_idx
+
+    @staticmethod
+    def _variant_meta_text(variant: dict[str, Any]) -> str:
+        if not variant.get("exists"):
+            return _NO_SAVE_LABEL
+        return (
+            f"Date : {variant.get('mtime_label') or '—'}  ·  "
+            f"Taille : {variant.get('size_label') or '—'}  ·  "
+            f"Fichiers : {variant.get('file_count') or 0}"
+        )
+
+    def _add_variant_row(
+        self,
+        layout: QVBoxLayout,
+        index: int,
+        variant: dict[str, Any],
+        *,
+        select: bool,
+    ) -> None:
+        path = str(variant.get("path") or "")
+        if not path:
+            return
+        frame = QFrame()
+        frame.setObjectName("metaPanel")
+        frame.setFrameShape(QFrame.Shape.NoFrame)
+        frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row = QVBoxLayout(frame)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(4)
+
+        radio = QRadioButton(path)
+        radio.setEnabled(bool(variant.get("exists")))
+        self._local_group.addButton(radio, index)
+        row.addWidget(radio)
+
+        meta = QLabel(self._variant_meta_text(variant))
+        meta.setObjectName("mutedLabel")
+        meta.setWordWrap(True)
+        row.addWidget(meta)
+        layout.addWidget(frame)
+
+        if select:
+            radio.setChecked(True)
+            self.selected_local_path = path
+
     def _add_local_variant_picker(
         self,
         root: QVBoxLayout,
@@ -112,50 +171,9 @@ class ConflictDialog(QDialog):
         layout.setSpacing(8)
 
         self._local_group = QButtonGroup(self)
-        # Préféer la plus récente existante
-        best_idx = -1
-        best_mtime = -1.0
+        best_idx = self._newest_variant_index(variants)
         for i, variant in enumerate(variants):
-            if not variant.get("exists"):
-                continue
-            mtime = float(variant.get("latest_mtime") or 0)
-            if mtime >= best_mtime:
-                best_mtime = mtime
-                best_idx = i
-
-        for i, variant in enumerate(variants):
-            path = str(variant.get("path") or "")
-            if not path:
-                continue
-            frame = QFrame()
-            frame.setObjectName("metaPanel")
-            frame.setFrameShape(QFrame.Shape.NoFrame)
-            frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            row = QVBoxLayout(frame)
-            row.setContentsMargins(10, 8, 10, 8)
-            row.setSpacing(4)
-
-            radio = QRadioButton(path)
-            radio.setEnabled(bool(variant.get("exists")))
-            self._local_group.addButton(radio, i)
-            row.addWidget(radio)
-
-            if variant.get("exists"):
-                meta = QLabel(
-                    f"Date : {variant.get('mtime_label') or '—'}  ·  "
-                    f"Taille : {variant.get('size_label') or '—'}  ·  "
-                    f"Fichiers : {variant.get('file_count') or 0}"
-                )
-            else:
-                meta = QLabel("Aucune sauvegarde")
-            meta.setObjectName("mutedLabel")
-            meta.setWordWrap(True)
-            row.addWidget(meta)
-            layout.addWidget(frame)
-
-            if i == best_idx:
-                radio.setChecked(True)
-                self.selected_local_path = path
+            self._add_variant_row(layout, i, variant, select=(i == best_idx))
 
         layout.addStretch(1)
         scroll.setWidget(container)
@@ -236,10 +254,10 @@ class ConflictDialog(QDialog):
         layout.addWidget(head)
 
         if not exists:
-            empty = QLabel("Aucune sauvegarde")
+            empty = QLabel(_NO_SAVE_LABEL)
             empty.setObjectName("mutedLabel")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setAccessibleName("Aucune sauvegarde")
+            empty.setAccessibleName(_NO_SAVE_LABEL)
             layout.addWidget(empty)
         else:
             for text in (f"Date : {mtime}", f"Taille : {size}", f"Fichiers : {files}"):

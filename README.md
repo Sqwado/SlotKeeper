@@ -111,7 +111,7 @@ py -3.13 -m pytest tests/ -q
 2. Compiler :
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.18 installer\SlotKeeper.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.19 installer\SlotKeeper.iss
 ```
 
 Sortie : `dist\SlotKeeper_setup.exe`

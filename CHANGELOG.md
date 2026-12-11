@@ -2,6 +2,27 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.19 — 2026-12-11
+
+### Summary
+
+> - Correctif ajout de jeu / upload Cloud : plus d’`[Errno 2] No such file` sur le staging `data.tmp-*`.
+
+### Fixed
+
+#### Sync & SFTP
+- L’archivage legacy ne déplace plus le staging `data.tmp-*` (rename final cassé)
+- ENOENT Paramiko géré sur mkdir / listdir / remove / rename
+- Écriture catalogue atomique avec restauration `.bak` si la bascule échoue
+- Purge des `data.tmp-*` orphelins (> 2 h)
+
+#### Quality
+- Réduction complexité cognitive Sonar (`sftp_service`, `sync_engine`, `conflict_dialog`, `main_window`)
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.18, ou installez `SlotKeeper_setup.exe` 1.0.19
+
 ## 1.0.18 — 2026-12-11
 
 ### Summary

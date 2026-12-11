@@ -230,26 +230,33 @@ class SftpService:
                 return False
             raise
 
+    @staticmethod
+    def _join_remote(current: str, part: str, *, absolute: bool) -> str:
+        if absolute:
+            return f"{current}/{part}"
+        return f"{current}/{part}" if current else part
+
+    def _stat_or_mkdir(self, sftp: paramiko.SFTPClient, current: str) -> None:
+        try:
+            sftp.stat(current)
+            return
+        except OSError as exc:
+            if not _is_enoent(exc):
+                raise
+        try:
+            sftp.mkdir(current)
+        except OSError as mkdir_exc:
+            try:
+                sftp.stat(current)
+            except OSError:
+                raise mkdir_exc from None
+
     def _mkdir_chain(self, parts: list[str], *, absolute: bool) -> None:
         sftp = self._require()
         current = ""
         for part in parts:
-            if absolute:
-                current = f"{current}/{part}"
-            else:
-                current = f"{current}/{part}" if current else part
-            try:
-                sftp.stat(current)
-            except OSError as exc:
-                if not _is_enoent(exc):
-                    raise
-                try:
-                    sftp.mkdir(current)
-                except OSError as mkdir_exc:
-                    try:
-                        sftp.stat(current)
-                    except OSError:
-                        raise mkdir_exc from exc
+            current = self._join_remote(current, part, absolute=absolute)
+            self._stat_or_mkdir(sftp, current)
 
     def ensure_remote_dir(self, remote_path: str) -> None:
         # Ne force pas un préfixe « / » : respecte remote_root relatif / normalisé
@@ -268,6 +275,45 @@ class SftpService:
                 return data.decode("utf-8")
             return str(data)
 
+    def _swap_text_into_place(
+        self,
+        sftp: paramiko.SFTPClient,
+        remote_path: str,
+        tmp: str,
+        bak: str,
+    ) -> None:
+        if self.exists(bak):
+            self.remove_path(bak)
+        if self.exists(remote_path):
+            sftp.rename(remote_path, bak)
+        sftp.rename(tmp, remote_path)
+        if self.exists(bak):
+            try:
+                self.remove_path(bak)
+            except OSError:
+                pass
+
+    def _recover_failed_text_write(
+        self,
+        sftp: paramiko.SFTPClient,
+        remote_path: str,
+        tmp: str,
+        bak: str,
+    ) -> None:
+        if self.exists(remote_path):
+            try:
+                self.remove_path(tmp)
+            except OSError:
+                pass
+            return
+        restore = bak if self.exists(bak) else (tmp if self.exists(tmp) else "")
+        if not restore:
+            return
+        try:
+            sftp.rename(restore, remote_path)
+        except OSError:
+            pass
+
     def write_text(self, remote_path: str, content: str) -> None:
         """Écriture atomique : .tmp → bascule ; restaure .bak si le rename échoue."""
         sftp = self._require()
@@ -279,33 +325,9 @@ class SftpService:
         with sftp.open(tmp, "w") as handle:
             handle.write(content.encode("utf-8"))
         try:
-            if self.exists(bak):
-                self.remove_path(bak)
-            if self.exists(remote_path):
-                sftp.rename(remote_path, bak)
-            sftp.rename(tmp, remote_path)
-            if self.exists(bak):
-                try:
-                    self.remove_path(bak)
-                except OSError:
-                    pass
+            self._swap_text_into_place(sftp, remote_path, tmp, bak)
         except OSError:
-            if not self.exists(remote_path):
-                if self.exists(bak):
-                    try:
-                        sftp.rename(bak, remote_path)
-                    except OSError:
-                        pass
-                elif self.exists(tmp):
-                    try:
-                        sftp.rename(tmp, remote_path)
-                    except OSError:
-                        pass
-            else:
-                try:
-                    self.remove_path(tmp)
-                except OSError:
-                    pass
+            self._recover_failed_text_write(sftp, remote_path, tmp, bak)
             raise
 
     def listdir(self, remote_path: str) -> list[str]:
@@ -316,6 +338,13 @@ class SftpService:
             if _is_enoent(exc):
                 return []
             raise
+
+    def _ignore_enoent(self, action: Callable[[], None]) -> None:
+        try:
+            action()
+        except OSError as exc:
+            if not _is_enoent(exc):
+                raise
 
     def remove_path(self, remote_path: str) -> None:
         sftp = self._require()
@@ -328,17 +357,9 @@ class SftpService:
         if stat.S_ISDIR(attrs.st_mode):
             for name in self.listdir(remote_path):
                 self.remove_path(f"{remote_path.rstrip('/')}/{name}")
-            try:
-                sftp.rmdir(remote_path)
-            except OSError as exc:
-                if not _is_enoent(exc):
-                    raise
-        else:
-            try:
-                sftp.remove(remote_path)
-            except OSError as exc:
-                if not _is_enoent(exc):
-                    raise
+            self._ignore_enoent(lambda: sftp.rmdir(remote_path))
+            return
+        self._ignore_enoent(lambda: sftp.remove(remote_path))
 
     def rename(self, src: str, dst: str) -> None:
         sftp = self._require()

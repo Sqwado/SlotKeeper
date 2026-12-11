@@ -713,6 +713,81 @@ class SyncEngine:
             if progress:
                 progress(name, index, total)
 
+    @staticmethod
+    def _resolve_keep_local_source(
+        local_save_path: str,
+        paths: list[str],
+        preferred_local_path: str | None,
+    ) -> str:
+        preferred = str(preferred_local_path or "").strip()
+        if preferred:
+            preferred_meta = collect_local_metadata(preferred)
+            return preferred if preferred_meta.exists else local_save_path
+        newest_path, newest_meta = pick_newest_local_save(paths)
+        if newest_meta.exists and newest_path:
+            return newest_path
+        return local_save_path
+
+    def _apply_keep_local(
+        self,
+        *,
+        game_id: str,
+        local_save_path: str,
+        username: str,
+        paths: list[str],
+        preferred_local_path: str | None,
+        max_archives: int,
+        progress: ProgressCallback | None,
+        is_single_file: bool | None,
+        keep_local_backup: bool,
+    ) -> str:
+        source = self._resolve_keep_local_source(
+            local_save_path, paths, preferred_local_path
+        )
+        self.upload_local_to_cloud(
+            game_id=game_id,
+            local_save_path=source,
+            username=username,
+            max_archives=max_archives,
+            progress=progress,
+            archive_existing=True,
+        )
+        SyncEngine.sync_all_local_copies(
+            source,
+            paths,
+            is_single_file=is_single_file,
+            keep_local_backup=keep_local_backup,
+        )
+        return "uploaded"
+
+    def _apply_take_cloud(
+        self,
+        *,
+        game_id: str,
+        local_save_path: str,
+        username: str,
+        paths: list[str],
+        keep_local_backup: bool,
+        progress: ProgressCallback | None,
+        is_single_file: bool | None,
+    ) -> str:
+        self.download_cloud_to_local(
+            game_id=game_id,
+            local_save_path=local_save_path,
+            username=username,
+            keep_local_backup=keep_local_backup,
+            progress=progress,
+            is_single_file=is_single_file,
+            mirror_paths=None,
+        )
+        SyncEngine.sync_all_local_copies(
+            local_save_path,
+            paths,
+            is_single_file=is_single_file,
+            keep_local_backup=keep_local_backup,
+        )
+        return "downloaded"
+
     def apply_decision(
         self,
         decision: SyncDecision,
@@ -735,48 +810,27 @@ class SyncEngine:
             paths = [local_save_path, *(mirror_paths or [])]
 
         if decision == SyncDecision.KEEP_LOCAL:
-            # Source = choix utilisateur, sinon save locale la plus récente
-            preferred = str(preferred_local_path or "").strip()
-            if preferred:
-                preferred_meta = collect_local_metadata(preferred)
-                source = preferred if preferred_meta.exists else local_save_path
-            else:
-                newest_path, newest_meta = pick_newest_local_save(paths)
-                source = newest_path if newest_meta.exists and newest_path else local_save_path
-            self.upload_local_to_cloud(
-                game_id=game_id,
-                local_save_path=source,
-                username=username,
-                max_archives=max_archives,
-                progress=progress,
-                archive_existing=True,
-            )
-            # Aligne tous les launchers / miroirs sur cette save
-            SyncEngine.sync_all_local_copies(
-                source,
-                paths,
-                is_single_file=is_single_file,
-                keep_local_backup=keep_local_backup,
-            )
-            return "uploaded"
-        if decision == SyncDecision.TAKE_CLOUD:
-            # Download vers le primary, puis fan-out vers tous les autres chemins
-            self.download_cloud_to_local(
+            return self._apply_keep_local(
                 game_id=game_id,
                 local_save_path=local_save_path,
                 username=username,
+                paths=paths,
+                preferred_local_path=preferred_local_path,
+                max_archives=max_archives,
+                progress=progress,
+                is_single_file=is_single_file,
+                keep_local_backup=keep_local_backup,
+            )
+        if decision == SyncDecision.TAKE_CLOUD:
+            return self._apply_take_cloud(
+                game_id=game_id,
+                local_save_path=local_save_path,
+                username=username,
+                paths=paths,
                 keep_local_backup=keep_local_backup,
                 progress=progress,
                 is_single_file=is_single_file,
-                mirror_paths=None,
             )
-            SyncEngine.sync_all_local_copies(
-                local_save_path,
-                paths,
-                is_single_file=is_single_file,
-                keep_local_backup=keep_local_backup,
-            )
-            return "downloaded"
         return "ignored"
 
     def _prune_archives(self, archive_root: str, max_archives: int) -> None:
