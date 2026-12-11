@@ -14,13 +14,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
 
 from core.catalog_service import CatalogService
-from core.config_manager import expand_env_path
+from core.config_manager import ConfigManager, expand_env_path
 from ui.i18n import tr
 from ui.switch import SwitchRow
 
@@ -80,6 +81,25 @@ class LinkCloudDialog(QDialog):
         form.addRow("Chemin de save", path_row)
 
         root.addLayout(form)
+
+        mirrors_hint = QLabel(
+            "Miroirs locaux (mêmes fichiers de save dans d'autres dossiers)"
+        )
+        mirrors_hint.setObjectName("mutedLabel")
+        mirrors_hint.setWordWrap(True)
+        root.addWidget(mirrors_hint)
+        self.mirrors_list = QListWidget()
+        self.mirrors_list.setMinimumHeight(64)
+        root.addWidget(self.mirrors_list)
+        mirrors_btns = QHBoxLayout()
+        add_mirror = QPushButton("Ajouter…")
+        add_mirror.clicked.connect(self._add_mirror)
+        remove_mirror = QPushButton("Retirer")
+        remove_mirror.clicked.connect(self._remove_mirror)
+        mirrors_btns.addWidget(add_mirror)
+        mirrors_btns.addWidget(remove_mirror)
+        mirrors_btns.addStretch(1)
+        root.addLayout(mirrors_btns)
 
         status_parts: list[str] = []
         if self.resolution.get("exists") and Path(self.resolution["suggested"]).exists():
@@ -143,6 +163,33 @@ class LinkCloudDialog(QDialog):
         if path:
             self.path_combo.setCurrentText(path)
 
+    def _mirror_paths(self) -> list[str]:
+        return [
+            self.mirrors_list.item(i).text().strip()
+            for i in range(self.mirrors_list.count())
+            if self.mirrors_list.item(i).text().strip()
+        ]
+
+    def _add_mirror(self) -> None:
+        if self.is_single_file:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Fichier miroir", "", "Tous les fichiers (*.*)"
+            )
+        else:
+            path = QFileDialog.getExistingDirectory(self, "Dossier miroir")
+        if not path:
+            return
+        primary = self.path_combo.currentText().strip()
+        mirrors = ConfigManager.normalize_save_mirrors(primary, self._mirror_paths() + [path])
+        self.mirrors_list.clear()
+        for item in mirrors:
+            self.mirrors_list.addItem(item)
+
+    def _remove_mirror(self) -> None:
+        row = self.mirrors_list.currentRow()
+        if row >= 0:
+            self.mirrors_list.takeItem(row)
+
     def _validate(self) -> None:
         exe_path = self.exe_edit.text().strip()
         save_path = self.path_combo.currentText().strip()
@@ -162,13 +209,27 @@ class LinkCloudDialog(QDialog):
                 "Le chemin n'existe pas. Cochez « Créer l'arborescence » ou choisissez un autre chemin.",
             )
             return
+        if not self.create_path_check.isChecked():
+            for mirror in self._mirror_paths():
+                if not Path(expand_env_path(mirror)).exists():
+                    QMessageBox.warning(
+                        self,
+                        "Validation",
+                        f"Miroir introuvable :\n{mirror}\n"
+                        "Cochez « Créer l'arborescence » ou retirez ce miroir.",
+                    )
+                    return
         self.accept()
 
     def result_data(self) -> dict:
+        save_path = self.path_combo.currentText().strip()
         return {
             "game_id": self.game_id,
             "exe_path": self.exe_edit.text().strip(),
-            "local_save_path": self.path_combo.currentText().strip(),
+            "local_save_path": save_path,
+            "local_save_mirrors": ConfigManager.normalize_save_mirrors(
+                save_path, self._mirror_paths()
+            ),
             "download_now": self.download_check.isChecked(),
             "create_path": self.create_path_check.isChecked(),
             "is_single_file": self.is_single_file,

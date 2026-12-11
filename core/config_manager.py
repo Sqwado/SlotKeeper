@@ -263,22 +263,66 @@ class ConfigManager:
     def get_game(self, game_id: str, user: str | None = None) -> dict[str, Any] | None:
         return self.get_installed_games(user).get(game_id)
 
+    @staticmethod
+    def normalize_save_mirrors(
+        primary: str,
+        mirrors: list[str] | tuple[str, ...] | None,
+    ) -> list[str]:
+        """Déduplique les miroirs et exclut le chemin principal."""
+        primary_key = expand_env_path(primary).strip().lower()
+        seen: set[str] = {primary_key} if primary_key else set()
+        cleaned: list[str] = []
+        for raw in mirrors or []:
+            path = str(raw or "").strip()
+            if not path:
+                continue
+            key = expand_env_path(path).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(path)
+        return cleaned
+
+    @staticmethod
+    def game_save_mirrors(game: dict[str, Any] | None) -> list[str]:
+        if not game:
+            return []
+        primary = str(game.get("local_save_path") or "")
+        return ConfigManager.normalize_save_mirrors(primary, game.get("local_save_mirrors") or [])
+
+    @staticmethod
+    def game_all_save_paths(game: dict[str, Any] | None) -> list[str]:
+        """Chemin principal + miroirs (ordre : primary d'abord)."""
+        if not game:
+            return []
+        primary = str(game.get("local_save_path") or "").strip()
+        paths: list[str] = []
+        if primary:
+            paths.append(primary)
+        paths.extend(ConfigManager.game_save_mirrors(game))
+        return paths
+
     def upsert_game(
         self,
         game_id: str,
         exe_path: str,
         local_save_path: str,
         user: str | None = None,
+        local_save_mirrors: list[str] | None = None,
     ) -> None:
         user = user or self.active_user
         if not user:
             raise ValueError("Aucun utilisateur actif.")
         self.ensure_user(user)
         games = self.data["user_profiles"][user].setdefault("installed_games", {})
-        games[game_id] = {
+        mirrors = self.normalize_save_mirrors(local_save_path, local_save_mirrors)
+        entry: dict[str, Any] = {
             "exe_path": exe_path,
             "local_save_path": local_save_path,
         }
+        if mirrors:
+            entry["local_save_mirrors"] = mirrors
+        games[game_id] = entry
         self.save()
 
     def remove_game(self, game_id: str, user: str | None = None) -> None:

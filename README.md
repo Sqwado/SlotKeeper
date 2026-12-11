@@ -25,7 +25,7 @@ Application desktop Windows pour synchroniser les sauvegardes de jeux entre plus
 
 1. Téléchargez `SlotKeeper_setup.exe` depuis la [page Releases](../../releases/latest)
 2. Installez, puis configurez SFTP + profil dans **Paramètres**
-3. Ajoutez un jeu (exécutable + dossier/fichier de sauvegarde)
+3. Ajoutez un jeu (exécutable + save). Si plusieurs launchers ont chacun leur dossier de save, ajoutez-les en miroirs : SlotKeeper garde tous les dossiers alignés (entre launchers et entre machines)
 
 Les mises à jour sont proposées automatiquement au démarrage (désactivable dans les paramètres).
 
@@ -111,7 +111,7 @@ py -3.13 -m pytest tests/ -q
 2. Compiler :
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.15 installer\SlotKeeper.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.16 installer\SlotKeeper.iss
 ```
 
 Sortie : `dist\SlotKeeper_setup.exe`

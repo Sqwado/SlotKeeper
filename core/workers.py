@@ -79,12 +79,22 @@ class ConnectAndRefreshWorker(QThread):
                 raise ValueError("Aucun profil utilisateur actif.")
 
             # Prépare le local AVANT d'ouvrir SFTP (pas de session idle pendant rglob)
+            # Parmi primary + miroirs, on compare la save locale la plus récente.
+            from core.sync_engine import pick_newest_local_save
+
             installed = self.config.get_installed_games(username)
             self.progress.emit("Analyse locale…")
-            local_metas = {
-                game_id: collect_local_metadata(local_info["local_save_path"])
-                for game_id, local_info in installed.items()
-            }
+            local_metas: dict[str, Any] = {}
+            newest_paths: dict[str, str] = {}
+            for game_id, local_info in installed.items():
+                paths = ConfigManager.game_all_save_paths(local_info)
+                newest_path, newest_meta = pick_newest_local_save(paths)
+                if newest_path is None:
+                    primary = str(local_info.get("local_save_path") or "")
+                    newest_path = primary
+                    newest_meta = collect_local_metadata(primary) if primary else newest_meta
+                local_metas[game_id] = newest_meta
+                newest_paths[game_id] = newest_path
 
             info = connection_info_from_config(self.config)
             self.progress.emit("Connexion SFTP…")
@@ -104,7 +114,9 @@ class ConnectAndRefreshWorker(QThread):
                 try:
                     comparison = sync.compare(
                         game_id=game_id,
-                        local_save_path=local_info["local_save_path"],
+                        local_save_path=newest_paths.get(
+                            game_id, local_info["local_save_path"]
+                        ),
                         username=username,
                         local_meta=local_metas.get(game_id),
                     )
@@ -166,6 +178,7 @@ class SyncActionWorker(QThread):
             local_path = self.local_save_path or (game or {}).get("local_save_path")
             if not local_path:
                 raise ValueError("Chemin de sauvegarde local manquant.")
+            all_paths = ConfigManager.game_all_save_paths(game) or [local_path]
 
             settings = self.config.app_settings
             sync = SyncEngine(sftp)
@@ -182,6 +195,7 @@ class SyncActionWorker(QThread):
                 max_archives=int(settings.get("max_remote_archives", 5)),
                 progress=_progress,
                 is_single_file=self.is_single_file,
+                all_local_paths=all_paths,
             )
             self.finished_ok.emit(self.game_id, action)
         except Exception as exc:  # noqa: BLE001
@@ -205,6 +219,7 @@ class PublishGameWorker(QThread):
         exe_path: str,
         local_save_path: str,
         upload_now: bool,
+        local_save_mirrors: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -212,6 +227,7 @@ class PublishGameWorker(QThread):
         self.name = name
         self.exe_path = exe_path
         self.local_save_path = local_save_path
+        self.local_save_mirrors = list(local_save_mirrors or [])
         self.upload_now = upload_now
 
     def run(self) -> None:
@@ -227,6 +243,7 @@ class PublishGameWorker(QThread):
                 exe_path=self.exe_path,
                 local_save_path=self.local_save_path,
                 user=username,
+                local_save_mirrors=self.local_save_mirrors,
             )
 
             info = connection_info_from_config(self.config)
@@ -255,6 +272,16 @@ class PublishGameWorker(QThread):
                     max_archives=int(self.config.app_settings.get("max_remote_archives", 5)),
                     archive_existing=True,
                 )
+                if self.local_save_mirrors:
+                    keep_backup = bool(
+                        self.config.app_settings.get("keep_local_backup", True)
+                    )
+                    SyncEngine.sync_all_local_copies(
+                        self.local_save_path,
+                        [self.local_save_path, *self.local_save_mirrors],
+                        is_single_file=is_single,
+                        keep_local_backup=keep_backup,
+                    )
 
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001
@@ -279,6 +306,7 @@ class LinkCloudGameWorker(QThread):
         download_now: bool,
         create_path: bool,
         is_single_file: bool,
+        local_save_mirrors: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -288,6 +316,7 @@ class LinkCloudGameWorker(QThread):
         self.download_now = download_now
         self.create_path = create_path
         self.is_single_file = is_single_file
+        self.local_save_mirrors = list(local_save_mirrors or [])
 
     def run(self) -> None:
         sftp = SftpService()
@@ -295,11 +324,14 @@ class LinkCloudGameWorker(QThread):
         try:
             if self.create_path:
                 CatalogService.create_local_save_path(self.local_save_path, self.is_single_file)
+                for mirror in self.local_save_mirrors:
+                    CatalogService.create_local_save_path(mirror, self.is_single_file)
 
             self.config.upsert_game(
                 game_id=self.game_id,
                 exe_path=self.exe_path,
                 local_save_path=self.local_save_path,
+                local_save_mirrors=self.local_save_mirrors,
             )
             linked = True
 
@@ -323,6 +355,8 @@ class LinkCloudGameWorker(QThread):
                 local_save_path=self.local_save_path,
                 username=username,
                 keep_local_backup=bool(self.config.app_settings.get("keep_local_backup", True)),
+                is_single_file=self.is_single_file,
+                mirror_paths=self.local_save_mirrors,
             )
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001

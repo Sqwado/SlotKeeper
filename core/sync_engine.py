@@ -89,6 +89,37 @@ def collect_local_metadata(local_path: str) -> PathMetadata:
     return meta
 
 
+def pick_newest_local_save(
+    paths: list[str] | tuple[str, ...] | None,
+) -> tuple[str | None, PathMetadata]:
+    """Parmi plusieurs dossiers/fichiers locaux, choisit la save la plus récente."""
+    best_path: str | None = None
+    best_meta = PathMetadata(path="")
+    for raw in paths or []:
+        path = str(raw or "").strip()
+        if not path:
+            continue
+        meta = collect_local_metadata(path)
+        if not meta.exists:
+            continue
+        if best_path is None:
+            best_path, best_meta = path, meta
+            continue
+        # Contenu plus récent d'abord ; à mtime égal, signature différente = on garde le 1er
+        if meta.latest_mtime > best_meta.latest_mtime:
+            best_path, best_meta = path, meta
+            continue
+        if (
+            meta.latest_mtime == best_meta.latest_mtime
+            and meta.content_sig
+            and best_meta.content_sig
+            and meta.content_sig != best_meta.content_sig
+            and meta.total_size >= best_meta.total_size
+        ):
+            best_path, best_meta = path, meta
+    return best_path, best_meta
+
+
 def format_size(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} o"
@@ -445,6 +476,74 @@ class SyncEngine:
         else:
             self.sftp.download_path(remote_data, str(staging), progress=progress)
 
+    @staticmethod
+    def replicate_local_save(
+        source_path: str,
+        dest_path: str,
+        *,
+        is_single_file: bool | None = None,
+        keep_local_backup: bool = True,
+    ) -> None:
+        """Copie une save locale (primary → miroir), fichier ou dossier."""
+        source = Path(expand_env_path(source_path))
+        dest = Path(expand_env_path(dest_path))
+        if not source.exists():
+            raise FileNotFoundError(f"Source introuvable : {source}")
+        if source.resolve() == dest.resolve():
+            return
+        prefer_file = SyncEngine._prefer_as_file(source, is_single_file)
+        if dest.exists() and keep_local_backup:
+            SyncEngine._backup_local(dest)
+        SyncEngine._clear_path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if prefer_file or source.is_file():
+            shutil.copy2(source, dest)
+            return
+        shutil.copytree(source, dest)
+
+    def _replicate_to_mirrors(
+        self,
+        primary_path: str,
+        mirror_paths: list[str] | None,
+        *,
+        is_single_file: bool | None,
+        keep_local_backup: bool,
+    ) -> None:
+        for mirror in mirror_paths or []:
+            self.replicate_local_save(
+                primary_path,
+                mirror,
+                is_single_file=is_single_file,
+                keep_local_backup=keep_local_backup,
+            )
+
+    @staticmethod
+    def sync_all_local_copies(
+        source_path: str,
+        all_paths: list[str] | None,
+        *,
+        is_single_file: bool | None = None,
+        keep_local_backup: bool = True,
+    ) -> None:
+        """Réplique source → tous les autres chemins (launchers / miroirs)."""
+        source_key = str(Path(expand_env_path(source_path)).resolve()).lower()
+        for raw in all_paths or []:
+            path = str(raw or "").strip()
+            if not path:
+                continue
+            try:
+                dest_key = str(Path(expand_env_path(path)).resolve()).lower()
+            except OSError:
+                dest_key = expand_env_path(path).strip().lower()
+            if dest_key == source_key:
+                continue
+            SyncEngine.replicate_local_save(
+                source_path,
+                path,
+                is_single_file=is_single_file,
+                keep_local_backup=keep_local_backup,
+            )
+
     def download_cloud_to_local(
         self,
         game_id: str,
@@ -453,6 +552,7 @@ class SyncEngine:
         keep_local_backup: bool = True,
         progress: ProgressCallback | None = None,
         is_single_file: bool | None = None,
+        mirror_paths: list[str] | None = None,
     ) -> None:
         remote_data = self.resolve_remote_save_path(username, game_id)
         if not remote_data:
@@ -479,6 +579,12 @@ class SyncEngine:
         except (OSError, RuntimeError):
             self._clear_path(staging)
             raise
+        self._replicate_to_mirrors(
+            local_save_path,
+            mirror_paths,
+            is_single_file=is_single_file,
+            keep_local_backup=keep_local_backup,
+        )
 
     def _promote_temp_to_live(
         self,
@@ -545,20 +651,38 @@ class SyncEngine:
         max_archives: int = 5,
         progress: ProgressCallback | None = None,
         is_single_file: bool | None = None,
+        mirror_paths: list[str] | None = None,
+        all_local_paths: list[str] | None = None,
     ) -> str:
         if decision == SyncDecision.IGNORE:
             return "ignored"
+
+        paths = list(all_local_paths or [])
+        if not paths:
+            paths = [local_save_path, *(mirror_paths or [])]
+
         if decision == SyncDecision.KEEP_LOCAL:
+            # Source = save locale la plus récente (n'importe quel launcher)
+            newest_path, newest_meta = pick_newest_local_save(paths)
+            source = newest_path if newest_meta.exists and newest_path else local_save_path
             self.upload_local_to_cloud(
                 game_id=game_id,
-                local_save_path=local_save_path,
+                local_save_path=source,
                 username=username,
                 max_archives=max_archives,
                 progress=progress,
                 archive_existing=True,
             )
+            # Aligne tous les launchers / miroirs sur cette save
+            SyncEngine.sync_all_local_copies(
+                source,
+                paths,
+                is_single_file=is_single_file,
+                keep_local_backup=keep_local_backup,
+            )
             return "uploaded"
         if decision == SyncDecision.TAKE_CLOUD:
+            # Download vers le primary, puis fan-out vers tous les autres chemins
             self.download_cloud_to_local(
                 game_id=game_id,
                 local_save_path=local_save_path,
@@ -566,6 +690,13 @@ class SyncEngine:
                 keep_local_backup=keep_local_backup,
                 progress=progress,
                 is_single_file=is_single_file,
+                mirror_paths=None,
+            )
+            SyncEngine.sync_all_local_copies(
+                local_save_path,
+                paths,
+                is_single_file=is_single_file,
+                keep_local_backup=keep_local_backup,
             )
             return "downloaded"
         return "ignored"

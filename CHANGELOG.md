@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.16 — 2026-12-11
+
+### Summary
+
+> - Miroirs de sauvegarde multi-launchers : même état de save entre dossiers locaux, et sync Cloud depuis la copie la plus récente.
+
+### New
+
+#### Sync
+- Plusieurs dossiers/fichiers locaux par jeu (`local_save_mirrors`)
+- À la sync / fermeture : upload depuis la save la plus récente, puis réplique vers tous les launchers
+- Download Cloud répliqué sur tous les chemins locaux
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.15, ou installez `SlotKeeper_setup.exe` 1.0.16
+
 ## 1.0.15 — 2026-12-11
 
 ### Summary

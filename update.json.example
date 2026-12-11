@@ -1,9 +1,9 @@
 {
-  "latest_version": "1.0.15",
-  "description": "SlotKeeper 1.0.15",
-  "installer_url": "https://github.com/OWNER/SlotKeeper/releases/download/v1.0.15/SlotKeeper_setup.exe",
-  "portable_url": "https://github.com/OWNER/SlotKeeper/releases/download/v1.0.15/SlotKeeper-portable.zip",
-  "release_url": "https://github.com/OWNER/SlotKeeper/releases/tag/v1.0.15",
+  "latest_version": "1.0.16",
+  "description": "SlotKeeper 1.0.16",
+  "installer_url": "https://github.com/OWNER/SlotKeeper/releases/download/v1.0.16/SlotKeeper_setup.exe",
+  "portable_url": "https://github.com/OWNER/SlotKeeper/releases/download/v1.0.16/SlotKeeper-portable.zip",
+  "release_url": "https://github.com/OWNER/SlotKeeper/releases/tag/v1.0.16",
   "installer_sha256": "",
   "portable_sha256": "",
   "features": {}

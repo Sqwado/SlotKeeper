@@ -786,10 +786,15 @@ class MainWindow(QMainWindow):
                 (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
                 (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
             ]
+            primary = str(info.get("local_save_path", "") or "")
+            mirrors = ConfigManager.game_save_mirrors(info)
+            subtitle = primary
+            if mirrors:
+                subtitle = f"{primary}\n+ {len(mirrors)} miroir(s)"
             card = GameCard(
                 game_id,
                 name,
-                info.get("local_save_path", ""),
+                subtitle,
                 self._game_status_key(game_id),
                 actions,
             )
@@ -884,6 +889,7 @@ class MainWindow(QMainWindow):
                 exe_path=data["exe_path"],
                 local_save_path=data["local_save_path"],
                 upload_now=data["upload_now"],
+                local_save_mirrors=data.get("local_save_mirrors") or [],
             )
             self._keep_worker(worker)
             worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
@@ -914,6 +920,7 @@ class MainWindow(QMainWindow):
                 download_now=data["download_now"],
                 create_path=data["create_path"],
                 is_single_file=data["is_single_file"],
+                local_save_mirrors=data.get("local_save_mirrors") or [],
             )
             self._keep_worker(worker)
             self.statusBar().showMessage("Liaison du jeu Cloud…")
@@ -1028,17 +1035,55 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Jeu lancé : {self._game_display_name(game_id)}")
 
     def _on_game_closed(self, game_id: str) -> None:
+        from core.sync_engine import SyncEngine, pick_newest_local_save
+
         self.running_games.discard(game_id)
         self._render_lists()
         name = self._game_display_name(game_id)
-        comparison = self.comparisons.get(game_id) or {}
-        if comparison.get("result") == CompareResult.EQUAL.value:
+
+        # Parmi primary + miroirs : la save la plus récente (n'importe quel launcher)
+        game = self.config.get_game(game_id)
+        all_paths = ConfigManager.game_all_save_paths(game)
+        newest_path, newest_meta = pick_newest_local_save(all_paths)
+        cloud = (self.comparisons.get(game_id) or {}).get("cloud") or {}
+        cloud_sig = str(cloud.get("content_sig") or "")
+        local_matches_cloud = bool(
+            newest_meta.exists
+            and cloud_sig
+            and newest_meta.content_sig
+            and newest_meta.content_sig == cloud_sig
+        )
+
+        if local_matches_cloud and len(all_paths) <= 1:
             self.statusBar().showMessage(f"Jeu fermé : {name} (déjà synchronisé)")
             return
-        self.statusBar().showMessage(f"Jeu fermé — upload Cloud : {name}")
+
+        if local_matches_cloud and newest_path and len(all_paths) > 1:
+            # Cloud OK — aligne seulement les launchers entre eux (pas de re-upload)
+            try:
+                catalog_flag = self.catalog.get("games", {}).get(game_id, {}).get(
+                    "is_single_file"
+                )
+                SyncEngine.sync_all_local_copies(
+                    newest_path,
+                    all_paths,
+                    is_single_file=bool(catalog_flag) if catalog_flag is not None else None,
+                    keep_local_backup=bool(
+                        self.config.app_settings.get("keep_local_backup", True)
+                    ),
+                )
+                self.statusBar().showMessage(
+                    f"Jeu fermé : {name} — miroirs alignés (déjà sync Cloud)"
+                )
+            except OSError as exc:
+                QMessageBox.warning(self, name, f"Alignement des miroirs impossible : {exc}")
+            return
+
+        self.statusBar().showMessage(f"Jeu fermé — sync Cloud + miroirs : {name}")
         self.tray.showMessage(
             "SlotKeeper",
-            f"Upload automatique après fermeture de {name}",
+            f"Sync après fermeture de {name}"
+            + (f" (depuis {newest_path})" if newest_path else ""),
             QSystemTrayIcon.MessageIcon.Information,
             2500,
         )
