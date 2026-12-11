@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+import os
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -28,6 +30,7 @@ from core.config_manager import (
     normalize_to_template,
     unique_game_id,
 )
+from core.sidecar_detect import suggest_icon_near_exe, suggest_save_paths_near_exe
 from ui.game_icons import clear_icon_cache, display_size, icon_for_game, pixmap_for_label
 from ui.i18n import tr
 from ui.icon_crop_dialog import IconCropDialog
@@ -45,12 +48,28 @@ def _path_display(path: str) -> tuple[str, str]:
     return title, parent
 
 
-class _PathRow(QWidget):
+def _dispose_widget(widget: QWidget | None) -> None:
+    """Retire un widget sans flash de fenêtre top-level Windows."""
+    if widget is None:
+        return
+    widget.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    widget.hide()
+    widget.setParent(None)
+    widget.deleteLater()
+
+
+class _PathRow(QFrame):
     """Ligne : nom visible + parent en muted (chemin complet en tooltip)."""
+
+    clicked = Signal()
 
     def __init__(self, path: str, *, kind: str, is_primary: bool, parent=None) -> None:
         super().__init__(parent)
+        self.path = path
+        self.kind = kind
         self.setObjectName("pathRow")
+        self.setProperty("selected", False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         title, folder = _path_display(path)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -60,25 +79,94 @@ class _PathRow(QWidget):
         text.setSpacing(2)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        name = QLabel(title)
+        name = QLabel(title, self)
         name.setObjectName("pathRowTitle")
         title_row.addWidget(name)
         if is_primary:
-            badge = QLabel("Principal")
+            badge = QLabel("Principal", self)
             badge.setObjectName("pathRowBadge")
             title_row.addWidget(badge)
         title_row.addStretch(1)
         text.addLayout(title_row)
         if folder:
-            sub = QLabel(folder)
+            sub = QLabel(folder, self)
             sub.setObjectName("pathRowSub")
             sub.setWordWrap(False)
             text.addWidget(sub)
         layout.addLayout(text, 1)
         self.setToolTip(path)
 
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", bool(selected))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
     def sizeHint(self) -> QSize:  # noqa: N802
         return QSize(200, 52)
+
+
+class _PathList(QFrame):
+    """Liste de chemins sans QListWidget/setItemWidget (évite les fenêtres fantômes)."""
+
+    changed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("pathList")
+        self.setMinimumHeight(96)
+        self.setMaximumHeight(160)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(4, 4, 4, 4)
+        self._layout.setSpacing(4)
+        self._layout.addStretch(1)
+        self._rows: list[_PathRow] = []
+        self._selected = -1
+
+    def count(self) -> int:
+        return len(self._rows)
+
+    def paths(self) -> list[str]:
+        return [row.path for row in self._rows]
+
+    def current_row(self) -> int:
+        return self._selected
+
+    def clear(self, *, emit: bool = True) -> None:
+        while self._rows:
+            row = self._rows.pop()
+            self._layout.removeWidget(row)
+            _dispose_widget(row)
+        self._selected = -1
+        if emit:
+            self.changed.emit()
+
+    def set_paths(self, paths: list[str], *, kind: str) -> None:
+        self.clear(emit=False)
+        for index, path in enumerate(paths):
+            self._append(path, kind=kind, is_primary=(index == 0))
+        self.changed.emit()
+
+    def _append(self, path: str, *, kind: str, is_primary: bool) -> None:
+        row = _PathRow(path, kind=kind, is_primary=is_primary, parent=self)
+        row.clicked.connect(lambda r=row: self._select_row(r))
+        # Avant le stretch final
+        self._layout.insertWidget(self._layout.count() - 1, row)
+        self._rows.append(row)
+
+    def _select_row(self, row: _PathRow) -> None:
+        try:
+            index = self._rows.index(row)
+        except ValueError:
+            return
+        self._selected = index
+        for i, item in enumerate(self._rows):
+            item.set_selected(i == index)
 
 
 class GameDialog(QDialog):
@@ -91,22 +179,32 @@ class GameDialog(QDialog):
         save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
         icon_path: str = "",
+        tags: list[str] | None = None,
         edit_mode: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Modifier le jeu" if edit_mode else "Ajouter un jeu")
         self.setMinimumWidth(580)
+        self.setAcceptDrops(True)
         self.edit_mode = edit_mode
         self._icon_path = str(icon_path or "").strip()
 
         root = QVBoxLayout(self)
         root.setSpacing(14)
 
+        drop_hint = QLabel(tr("game.drop_hint"))
+        drop_hint.setObjectName("mutedLabel")
+        drop_hint.setWordWrap(True)
+        root.addWidget(drop_hint)
+
         form = QFormLayout()
         form.setSpacing(10)
         self.name_edit = QLineEdit(name)
         self.name_edit.setPlaceholderText("Ex. Mon Jeu")
         form.addRow("Nom du jeu", self.name_edit)
+        self.tags_edit = QLineEdit(", ".join(tags or []))
+        self.tags_edit.setPlaceholderText(tr("game.tags_ph"))
+        form.addRow(tr("game.tags"), self.tags_edit)
         root.addLayout(form)
 
         # --- Icône ---
@@ -135,9 +233,8 @@ class GameDialog(QDialog):
         root.addLayout(icon_row)
 
         # --- Exécutables ---
-        self.exe_list = self._make_path_list()
-        for path in self._initial_paths(exe_path, extra_exes):
-            self._append_path_row(self.exe_list, path, kind="exe")
+        self.exe_list = _PathList(self)
+        self.exe_list.set_paths(self._initial_paths(exe_path, extra_exes), kind="exe")
         root.addLayout(
             self._section_header(
                 "Exécutables",
@@ -157,9 +254,8 @@ class GameDialog(QDialog):
         self._refresh_icon_preview()
 
         # --- Sauvegardes ---
-        self.save_list = self._make_path_list()
-        for path in self._initial_paths(save_path, save_mirrors):
-            self._append_path_row(self.save_list, path, kind="save")
+        self.save_list = _PathList(self)
+        self.save_list.set_paths(self._initial_paths(save_path, save_mirrors), kind="save")
         root.addLayout(
             self._section_header(
                 "Sauvegardes",
@@ -177,13 +273,13 @@ class GameDialog(QDialog):
         save_hint.setWordWrap(True)
         root.addWidget(save_hint)
         root.addWidget(self.save_list)
+        root.addLayout(self._shortcut_row())
 
         self.template_preview = QLabel("")
         self.template_preview.setObjectName("mutedLabel")
         self.template_preview.setWordWrap(True)
         root.addWidget(self.template_preview)
-        self.save_list.model().rowsInserted.connect(self._on_save_list_changed)
-        self.save_list.model().rowsRemoved.connect(self._on_save_list_changed)
+        self.save_list.changed.connect(self._refresh_template_preview)
         self._refresh_template_preview()
 
         self.upload_check = SwitchRow(tr("game.upload_now"))
@@ -221,17 +317,6 @@ class GameDialog(QDialog):
         return row
 
     @staticmethod
-    def _make_path_list() -> QListWidget:
-        widget = QListWidget()
-        widget.setObjectName("pathList")
-        widget.setMinimumHeight(96)
-        widget.setMaximumHeight(160)
-        widget.setSpacing(4)
-        widget.setUniformItemSizes(False)
-        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        return widget
-
-    @staticmethod
     def _initial_paths(primary: str, extras: list[str] | None) -> list[str]:
         paths: list[str] = []
         if primary and primary.strip():
@@ -242,39 +327,14 @@ class GameDialog(QDialog):
                 paths.append(path)
         return paths
 
-    @staticmethod
-    def _list_paths(widget: QListWidget) -> list[str]:
-        paths: list[str] = []
-        for i in range(widget.count()):
-            item = widget.item(i)
-            raw = item.data(Qt.ItemDataRole.UserRole)
-            path = str(raw or item.text() or "").strip()
-            if path:
-                paths.append(path)
-        return paths
-
-    def _rebuild_path_list(self, widget: QListWidget, paths: list[str], *, kind: str) -> None:
-        widget.clear()
-        for path in paths:
-            self._append_path_row(widget, path, kind=kind)
-
-    def _append_path_row(self, widget: QListWidget, path: str, *, kind: str) -> None:
-        item = QListWidgetItem()
-        item.setData(Qt.ItemDataRole.UserRole, path)
-        item.setToolTip(path)
-        widget.addItem(item)
-        row = _PathRow(path, kind=kind, is_primary=(widget.count() == 1))
-        item.setSizeHint(row.sizeHint())
-        widget.setItemWidget(item, row)
-
-    def _remove_list_row(self, widget: QListWidget) -> None:
-        row = widget.currentRow()
+    def _remove_list_row(self, widget: _PathList) -> None:
+        row = widget.current_row()
         if row < 0:
             return
         kind = "exe" if widget is self.exe_list else "save"
-        paths = self._list_paths(widget)
+        paths = widget.paths()
         del paths[row]
-        self._rebuild_path_list(widget, paths, kind=kind)
+        widget.set_paths(paths, kind=kind)
         if widget is self.exe_list:
             self._refresh_icon_preview()
         else:
@@ -282,12 +342,12 @@ class GameDialog(QDialog):
 
     def _add_path_to_list(
         self,
-        widget: QListWidget,
+        widget: _PathList,
         path: str,
         *,
         as_exe: bool,
     ) -> None:
-        current = self._list_paths(widget)
+        current = widget.paths()
         if not current:
             items = [path]
         else:
@@ -298,13 +358,74 @@ class GameDialog(QDialog):
             else:
                 items = [primary, *ConfigManager.normalize_save_mirrors(primary, extras)]
         kind = "exe" if as_exe else "save"
-        self._rebuild_path_list(widget, items, kind=kind)
+        widget.set_paths(items, kind=kind)
         if as_exe and not self.name_edit.text().strip():
             self.name_edit.setText(Path(path).stem)
         if as_exe:
             self._refresh_icon_preview()
         else:
             self._refresh_template_preview()
+
+    def _shortcut_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        label = QLabel(tr("game.shortcuts"))
+        label.setObjectName("mutedLabel")
+        row.addWidget(label)
+        shortcuts = [
+            ("%APPDATA%", os.environ.get("APPDATA", "")),
+            ("%LOCALAPPDATA%", os.environ.get("LOCALAPPDATA", "")),
+            ("Documents", str(Path.home() / "Documents")),
+        ]
+        for title, target in shortcuts:
+            if not target or not Path(target).is_dir():
+                continue
+            btn = QPushButton(title)
+            btn.setObjectName("pathListButton")
+            btn.clicked.connect(
+                lambda *_a, folder=target: self._add_save_from_shortcut(folder)
+            )
+            row.addWidget(btn)
+        row.addStretch(1)
+        return row
+
+    def _add_save_from_shortcut(self, start_dir: str) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Dossier de sauvegarde", start_dir
+        )
+        if path:
+            self._add_path_to_list(self.save_list, path, as_exe=False)
+
+    def _apply_sidecar_suggestions(self, exe_path: str) -> None:
+        if not self._icon_path:
+            suggested_icon = suggest_icon_near_exe(exe_path)
+            if suggested_icon:
+                self._icon_path = suggested_icon
+                clear_icon_cache()
+                self._refresh_icon_preview()
+        if self.save_list.count() == 0:
+            for save in suggest_save_paths_near_exe(exe_path):
+                self._add_path_to_list(self.save_list, save, as_exe=False)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        for url in event.mimeData().urls():
+            path = Path(url.toLocalFile())
+            if not path.exists():
+                continue
+            if path.is_file() and path.suffix.lower() == ".exe":
+                self._add_path_to_list(self.exe_list, str(path), as_exe=True)
+                self._apply_sidecar_suggestions(str(path))
+            elif path.is_dir():
+                self._add_path_to_list(self.save_list, str(path), as_exe=False)
+            elif path.is_file():
+                self._add_path_to_list(self.save_list, str(path), as_exe=False)
+        event.acceptProposedAction()
 
     def _add_exe(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -315,6 +436,7 @@ class GameDialog(QDialog):
         )
         if path:
             self._add_path_to_list(self.exe_list, path, as_exe=True)
+            self._apply_sidecar_suggestions(path)
 
     def _add_save_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Dossier de sauvegarde")
@@ -331,11 +453,8 @@ class GameDialog(QDialog):
         if path:
             self._add_path_to_list(self.save_list, path, as_exe=False)
 
-    def _on_save_list_changed(self, *_args) -> None:
-        self._refresh_template_preview()
-
     def _refresh_template_preview(self, *_args) -> None:
-        saves = self._list_paths(self.save_list)
+        saves = self.save_list.paths()
         if not saves:
             self.template_preview.setText("Template distant : —")
             return
@@ -345,7 +464,7 @@ class GameDialog(QDialog):
     def _refresh_icon_preview(self) -> None:
         if not hasattr(self, "exe_list") or not hasattr(self, "icon_preview"):
             return
-        exes = self._list_paths(self.exe_list)
+        exes = self.exe_list.paths()
         icon = icon_for_game(
             title=self.name_edit.text().strip() or "?",
             exe_path=exes[0] if exes else "",
@@ -380,8 +499,8 @@ class GameDialog(QDialog):
 
     def _validate(self) -> None:
         name = self.name_edit.text().strip()
-        exes = self._list_paths(self.exe_list)
-        saves = self._list_paths(self.save_list)
+        exes = self.exe_list.paths()
+        saves = self.save_list.paths()
 
         if not name:
             QMessageBox.warning(self, "Validation", "Le nom du jeu est obligatoire.")
@@ -414,8 +533,8 @@ class GameDialog(QDialog):
         game_id: str | None = None,
     ) -> dict:
         name = self.name_edit.text().strip()
-        exes = self._list_paths(self.exe_list)
-        saves = self._list_paths(self.save_list)
+        exes = self.exe_list.paths()
+        saves = self.save_list.paths()
         primary_exe = exes[0]
         primary_save = saves[0]
         resolved_id = (game_id or "").strip() or unique_game_id(name, existing_ids or [])
@@ -429,5 +548,6 @@ class GameDialog(QDialog):
                 primary_save, saves[1:]
             ),
             "icon_path": self._icon_path,
+            "tags": ConfigManager.normalize_tags(self.tags_edit.text()),
             "upload_now": self.upload_check.isChecked(),
         }

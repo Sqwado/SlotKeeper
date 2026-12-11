@@ -19,6 +19,8 @@ UI locale : http://127.0.0.1:9000 (projet `SlotKeeper`).
 
 Le script bootstrape le mot de passe admin local et un token dans `.sonar/local-token` (gitignored). Pas de SonarCloud.
 
+Profil Python forcé : **Sonar way comprehensive** (pas le « core » trop léger). Quality gate locale : `new_violations = 0` + duplications (sans coverage, non branchée).
+
 ### Après correction
 
 - Re-lancer `.\scripts\sonar_local.ps1 -SkipUp` (ou confirmer UI locale clean).

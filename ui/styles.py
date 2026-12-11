@@ -171,7 +171,8 @@ QLabel#gameIcon {
     border: none;
 }
 
-QListWidget#pathList {
+QListWidget#pathList,
+QFrame#pathList {
     background-color: #171C24;
     border: 1px solid #2A3340;
     border-radius: 10px;
@@ -194,8 +195,18 @@ QListWidget#pathList::item:hover {
     background-color: #1E2430;
 }
 
-QWidget#pathRow {
+QFrame#pathRow {
     background: transparent;
+    border: none;
+    border-radius: 8px;
+}
+
+QFrame#pathRow:hover {
+    background-color: #1E2430;
+}
+
+QFrame#pathRow[selected="true"] {
+    background-color: #243041;
 }
 
 QLabel#pathRowTitle {
@@ -525,7 +536,8 @@ QLabel#gameIcon {
     border: none;
 }
 
-QListWidget#pathList {
+QListWidget#pathList,
+QFrame#pathList {
     background-color: #F7F9FC;
     border: 1px solid #D5DCE5;
     border-radius: 10px;
@@ -548,8 +560,18 @@ QListWidget#pathList::item:hover {
     background-color: #EEF2F7;
 }
 
-QWidget#pathRow {
+QFrame#pathRow {
     background: transparent;
+    border: none;
+    border-radius: 8px;
+}
+
+QFrame#pathRow:hover {
+    background-color: #EEF2F7;
+}
+
+QFrame#pathRow[selected="true"] {
+    background-color: #E8F0FE;
 }
 
 QLabel#pathRowTitle {

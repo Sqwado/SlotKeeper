@@ -841,6 +841,52 @@ class SyncEngine:
         for old in entries[max_archives:]:
             self.sftp.remove_path(f"{archive_root.rstrip('/')}/{old}")
 
+    def list_archives(self, username: str, game_id: str) -> list[dict[str, Any]]:
+        """Snapshots Cloud (dossier archive/), du plus récent au plus ancien."""
+        remote_archive = self.sftp.game_archive_path(username, game_id)
+        if not self.sftp.exists(remote_archive):
+            return []
+        items: list[dict[str, Any]] = []
+        for name in sorted(self.sftp.listdir(remote_archive), reverse=True):
+            remote = f"{remote_archive.rstrip('/')}/{name}"
+            meta = self.sftp.collect_metadata(remote)
+            items.append(
+                {
+                    "name": name,
+                    "remote_path": remote,
+                    "size_label": format_size(int(meta.total_size or 0)),
+                    "mtime_label": format_mtime(float(meta.latest_mtime or 0)),
+                    "file_count": int(meta.file_count or 0),
+                }
+            )
+        return items
+
+    def restore_archive(
+        self,
+        username: str,
+        game_id: str,
+        archive_name: str,
+        local_save_path: str,
+        *,
+        keep_local_backup: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> None:
+        """Télécharge une archive Cloud vers le chemin local (remplace la save)."""
+        remote_archive = self.sftp.game_archive_path(username, game_id)
+        remote = f"{remote_archive.rstrip('/')}/{archive_name.lstrip('/')}"
+        if not self.sftp.exists(remote):
+            raise FileNotFoundError(f"Archive introuvable : {archive_name}")
+        local = Path(local_save_path)
+        if keep_local_backup and local.exists():
+            self._backup_local(local)
+        if local.exists():
+            if local.is_file():
+                local.unlink()
+            else:
+                shutil.rmtree(local)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        self.sftp.download_path(remote, str(local), progress=progress)
+
     @staticmethod
     def _prune_local_backups(local: Path, *, files: bool, keep: int) -> None:
         matcher = (

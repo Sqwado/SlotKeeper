@@ -5,8 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QIcon,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -27,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_manager import ConfigManager
+from core.event_journal import append_event
 from core.process_watcher import ProcessWatcher
 from core.sync_engine import CompareResult, SyncDecision
 from core.updater import (
@@ -43,18 +54,36 @@ from core.windows_integration import ensure_single_autostart
 from core.workers import (
     ConnectAndRefreshWorker,
     LinkCloudGameWorker,
+    ListArchivesWorker,
     PublishGameWorker,
+    RestoreArchiveWorker,
     SyncActionWorker,
     UpdateGameWorker,
 )
+from ui.archives_dialog import ArchivesDialog
 from ui.conflict_dialog import ConflictDialog
 from ui.game_dialog import GameDialog
 from ui.game_icons import display_size, icon_for_game, pixmap_for_label
 from ui.i18n import set_language, tr
+from ui.journal_dialog import JournalDialog
 from ui.link_cloud_dialog import LinkCloudDialog
 from ui.settings_dialog import SettingsDialog
 from ui.styles import apply_theme
 
+
+def _dispose_qt_widget(widget: QWidget | None) -> None:
+    """Retire un widget sans flash de fenêtre top-level Windows."""
+    if widget is None:
+        return
+    widget.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    widget.hide()
+    widget.setParent(None)
+    widget.deleteLater()
+
+
+_I18N_SYNC_ATTENTION = "main.sync_attention"
+_I18N_LAUNCH = "main.launch"
+_I18N_ARCHIVES_TITLE = "archives.title_short"
 
 STATUS_STYLES = {
     "equal": "statusOk",
@@ -164,7 +193,7 @@ class GameCard(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(12)
 
-        self.icon_label = QLabel()
+        self.icon_label = QLabel(self)
         side = display_size()
         self.icon_label.setFixedSize(side, side)
         self.icon_label.setObjectName("gameIcon")
@@ -174,15 +203,15 @@ class GameCard(QFrame):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(4)
-        self.title_label = QLabel(title)
+        self.title_label = QLabel(title, self)
         self.title_label.setStyleSheet(
             "font-size: 15px; font-weight: 600; background: transparent; border: none;"
         )
-        self.subtitle_label = QLabel(subtitle)
+        self.subtitle_label = QLabel(subtitle, self)
         self.subtitle_label.setObjectName("mutedLabel")
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setVisible(bool(subtitle.strip()))
-        self.status_label = QLabel()
+        self.status_label = QLabel(self)
         self.set_status(status_key)
         text_col.addWidget(self.title_label)
         text_col.addWidget(self.subtitle_label)
@@ -192,7 +221,7 @@ class GameCard(QFrame):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         for label, object_name, callback in actions:
-            btn = QPushButton(label)
+            btn = QPushButton(label, self)
             if object_name:
                 btn.setObjectName(object_name)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -225,8 +254,9 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_tray()
         self.watcher: ProcessWatcher | None = None
-        self._show_initial_window(start_minimized)
+        # Remplir la liste AVANT show() : un QWidget sans parent flash en fenêtre top-level.
         self._render_lists()
+        self._show_initial_window(start_minimized)
         if not self._can_connect():
             self.statusBar().showMessage(tr("main.configure_sftp"))
         self._schedule_startup_tasks(start_minimized)
@@ -256,6 +286,9 @@ class MainWindow(QMainWindow):
             self.config.app_settings.get("list_filter_status", "all")
         )
         self._list_filter_text = ""
+        self._list_filter_tag = ""
+        self._skip_sync_on_close = False
+        self._attention_queue: list[str] = []
 
     def _show_initial_window(self, start_minimized: bool) -> None:
         if start_minimized and QSystemTrayIcon.isSystemTrayAvailable():
@@ -314,21 +347,21 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
 
-    def _build_header(self, root: QVBoxLayout) -> None:
+    def _build_header(self, root: QVBoxLayout, host: QWidget) -> None:
         header = QHBoxLayout()
-        title = QLabel("SlotKeeper")
+        title = QLabel("SlotKeeper", host)
         title.setObjectName("titleLabel")
         title.setAccessibleName("SlotKeeper")
         header.addWidget(title)
-        version_label = QLabel(f"v{APP_VERSION}")
+        version_label = QLabel(f"v{APP_VERSION}", host)
         version_label.setObjectName("mutedLabel")
         version_label.setAccessibleName(f"Version {APP_VERSION}")
         header.addWidget(version_label)
         header.addStretch(1)
 
-        self.profile_label = QLabel()
+        self.profile_label = QLabel(host)
         header.addWidget(self.profile_label)
-        self.user_combo = QComboBox()
+        self.user_combo = QComboBox(host)
         self.user_combo.setMinimumWidth(140)
         self.user_combo.setAccessibleName(tr("main.profile"))
         self.profile_label.setBuddy(self.user_combo)
@@ -336,78 +369,96 @@ class MainWindow(QMainWindow):
         self.user_combo.currentTextChanged.connect(self._on_user_changed)
         header.addWidget(self.user_combo)
 
-        self.refresh_btn = QPushButton()
+        self.refresh_btn = QPushButton(host)
         self.refresh_btn.setAccessibleName(tr("main.refresh"))
         self.refresh_btn.clicked.connect(lambda: self.refresh_from_cloud(auto_conflicts=False))
         header.addWidget(self.refresh_btn)
 
-        self.add_btn = QPushButton()
+        self.add_btn = QPushButton(host)
         self.add_btn.setObjectName("primaryButton")
         self.add_btn.setAccessibleName(tr("main.add_game"))
         self.add_btn.clicked.connect(self._add_game)
         header.addWidget(self.add_btn)
 
-        self.settings_btn = QPushButton()
+        self.settings_btn = QPushButton(host)
         self.settings_btn.setAccessibleName(tr("main.settings"))
         self.settings_btn.clicked.connect(self._open_settings)
         header.addWidget(self.settings_btn)
         root.addLayout(header)
 
-    def _build_list_toolbar(self, root: QVBoxLayout) -> None:
+    def _build_list_toolbar(self, root: QVBoxLayout, host: QWidget) -> None:
         bar = QHBoxLayout()
         bar.setSpacing(8)
 
-        self.search_edit = QLineEdit()
+        self.search_edit = QLineEdit(host)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(180)
         self.search_edit.textChanged.connect(self._on_list_filter_changed)
         bar.addWidget(self.search_edit, 2)
 
-        self.filter_combo = QComboBox()
+        self.filter_combo = QComboBox(host)
         self.filter_combo.setMinimumWidth(150)
         self.filter_combo.currentIndexChanged.connect(self._on_list_filter_combo)
         bar.addWidget(self.filter_combo, 1)
 
-        self.sort_name_btn = QPushButton()
+        self.sort_name_btn = QPushButton(host)
         self.sort_name_btn.setObjectName("sortColumnButton")
         self.sort_name_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sort_name_btn.clicked.connect(lambda: self._toggle_sort("name"))
         bar.addWidget(self.sort_name_btn)
 
-        self.sort_status_btn = QPushButton()
+        self.sort_status_btn = QPushButton(host)
         self.sort_status_btn.setObjectName("sortColumnButton")
         self.sort_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sort_status_btn.clicked.connect(lambda: self._toggle_sort("status"))
         bar.addWidget(self.sort_status_btn)
 
+        self.tag_filter_combo = QComboBox(host)
+        self.tag_filter_combo.setMinimumWidth(120)
+        self.tag_filter_combo.currentIndexChanged.connect(self._on_tag_filter_changed)
+        bar.addWidget(self.tag_filter_combo, 0)
+
+        self.sync_attention_btn = QPushButton(host)
+        self.sync_attention_btn.setObjectName("primaryButton")
+        self.sync_attention_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sync_attention_btn.clicked.connect(self._sync_attention_games)
+        bar.addWidget(self.sync_attention_btn)
+
+        self.journal_btn = QPushButton(host)
+        self.journal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.journal_btn.clicked.connect(self._open_journal)
+        bar.addWidget(self.journal_btn)
+
         root.addLayout(bar)
         self._populate_filter_combo()
+        self._populate_tag_filter()
         self._refresh_sort_buttons()
 
     def _build_ui(self) -> None:
-        central = QWidget()
+        central = QWidget(self)
         central.setObjectName("centralHost")
         central.setAccessibleName("SlotKeeper")
         self.setCentralWidget(central)
+        self.setAcceptDrops(True)
         root = QVBoxLayout(central)
         root.setContentsMargins(18, 16, 18, 12)
         root.setSpacing(12)
 
-        self._build_header(root)
+        self._build_header(root, central)
 
-        self.machine_label = QLabel()
+        self.machine_label = QLabel(central)
         self.machine_label.setObjectName("mutedLabel")
         root.addWidget(self.machine_label)
 
-        self._build_list_toolbar(root)
+        self._build_list_toolbar(root, central)
         self._retranslate_chrome()
 
-        scroll = QScrollArea()
+        scroll = QScrollArea(central)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setAccessibleName(tr("main.section_linked"))
-        self.list_host = QWidget()
+        self.list_host = QWidget(scroll)
         self.list_host.setObjectName("listHost")
         self.list_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.list_layout = QVBoxLayout(self.list_host)
@@ -416,7 +467,7 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self.list_host)
         root.addWidget(scroll, 1)
 
-        status = QStatusBar()
+        status = QStatusBar(self)
         status.setAccessibleName(tr("main.ready"))
         self.setStatusBar(status)
         self.statusBar().showMessage(tr("main.ready"))
@@ -431,20 +482,14 @@ class MainWindow(QMainWindow):
             self.search_edit.setPlaceholderText(tr("main.filter_search"))
             self.search_edit.setAccessibleName(tr("main.filter_search"))
             self._populate_filter_combo()
+            self._populate_tag_filter()
             self._refresh_sort_buttons()
+        if hasattr(self, "sync_attention_btn"):
+            self.sync_attention_btn.setText(tr(_I18N_SYNC_ATTENTION))
+            self.journal_btn.setText(tr("main.journal"))
         if hasattr(self, "tray"):
             self.tray.setToolTip(tr("main.tray_tip"))
-            menu = self.tray.contextMenu()
-            if menu is not None:
-                labels = [
-                    tr("main.tray_open"),
-                    tr("main.tray_sync"),
-                    tr("main.tray_updates"),
-                    tr("main.tray_quit"),
-                ]
-                actions = [a for a in menu.actions() if not a.isSeparator()]
-                for action, text in zip(actions, labels):
-                    action.setText(text)
+            self._rebuild_tray_menu()
 
     def _populate_filter_combo(self) -> None:
         if not hasattr(self, "filter_combo"):
@@ -465,6 +510,67 @@ class MainWindow(QMainWindow):
         idx = self.filter_combo.findData(current)
         self.filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.filter_combo.blockSignals(False)
+
+    def _populate_tag_filter(self) -> None:
+        if not hasattr(self, "tag_filter_combo"):
+            return
+        current = self._list_filter_tag
+        tags: set[str] = set()
+        for info in self.config.get_installed_games().values():
+            tags.update(ConfigManager.normalize_tags(info.get("tags")))
+        for info in (self.catalog.get("games") or {}).values():
+            if isinstance(info, dict):
+                tags.update(ConfigManager.normalize_tags(info.get("tags")))
+        self.tag_filter_combo.blockSignals(True)
+        self.tag_filter_combo.clear()
+        self.tag_filter_combo.addItem(tr("main.filter_tag_all"), "")
+        for tag in sorted(tags, key=str.casefold):
+            self.tag_filter_combo.addItem(tag, tag)
+        idx = self.tag_filter_combo.findData(current)
+        self.tag_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.tag_filter_combo.blockSignals(False)
+
+    def _on_tag_filter_changed(self, _index: int) -> None:
+        self._list_filter_tag = str(self.tag_filter_combo.currentData() or "")
+        self._render_lists()
+
+    def _rebuild_tray_menu(self) -> None:
+        if not hasattr(self, "tray"):
+            return
+        old_menu = self.tray.contextMenu()
+        menu = QMenu(self)
+        open_action = QAction(tr("main.tray_open"), self)
+        open_action.triggered.connect(self._show_from_tray)
+        sync_action = QAction(tr("main.tray_sync"), self)
+        sync_action.triggered.connect(lambda: self.refresh_from_cloud(auto_conflicts=True))
+        attention_action = QAction(tr(_I18N_SYNC_ATTENTION), self)
+        attention_action.triggered.connect(self._sync_attention_games)
+        update_action = QAction(tr("main.tray_updates"), self)
+        update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
+        journal_action = QAction(tr("main.journal"), self)
+        journal_action.triggered.connect(self._open_journal)
+        skip_action = QAction(tr("main.skip_sync_close"), self)
+        skip_action.setCheckable(True)
+        skip_action.setChecked(self._skip_sync_on_close)
+        skip_action.toggled.connect(self._set_skip_sync_on_close)
+        quit_action = QAction(tr("main.tray_quit"), self)
+        quit_action.triggered.connect(self._quit_app)
+        menu.addAction(open_action)
+        menu.addAction(sync_action)
+        menu.addAction(attention_action)
+        menu.addAction(update_action)
+        menu.addAction(journal_action)
+        menu.addAction(skip_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+        self.tray.setContextMenu(menu)
+        if old_menu is not None and old_menu is not menu:
+            _dispose_qt_widget(old_menu)
+
+    def _set_skip_sync_on_close(self, enabled: bool) -> None:
+        self._skip_sync_on_close = bool(enabled)
+        msg = tr("main.skip_sync_on") if enabled else tr("main.skip_sync_off")
+        self.statusBar().showMessage(msg)
 
     def _sort_button_label(self, column: str, title: str) -> str:
         if self._list_sort != column:
@@ -562,22 +668,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(tr("main.tray_tip"))
         self.tray.setVisible(True)
 
-        menu = QMenu()
-        open_action = QAction(tr("main.tray_open"), self)
-        open_action.triggered.connect(self._show_from_tray)
-        sync_action = QAction(tr("main.tray_sync"), self)
-        sync_action.triggered.connect(lambda: self.refresh_from_cloud(auto_conflicts=True))
-        update_action = QAction(tr("main.tray_updates"), self)
-        update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
-        quit_action = QAction(tr("main.tray_quit"), self)
-        quit_action.triggered.connect(self._quit_app)
-
-        menu.addAction(open_action)
-        menu.addAction(sync_action)
-        menu.addAction(update_action)
-        menu.addSeparator()
-        menu.addAction(quit_action)
-        self.tray.setContextMenu(menu)
+        self._rebuild_tray_menu()
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
@@ -985,10 +1076,15 @@ class MainWindow(QMainWindow):
             item = self.list_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
-                widget.deleteLater()
+                _dispose_qt_widget(widget)
+
+    def _list_muted_label(self, text: str) -> QLabel:
+        label = QLabel(text, self.list_host)
+        label.setObjectName("mutedLabel")
+        return label
 
     def _add_section(self, title: str) -> None:
-        label = QLabel(title)
+        label = QLabel(title, self.list_host)
         label.setObjectName("sectionLabel")
         self.list_layout.addWidget(label)
 
@@ -1000,11 +1096,12 @@ class MainWindow(QMainWindow):
         return self.comparisons.get(game_id, {}).get("result", "missing_both")
 
     def _linked_search_blob(self, name: str, info: dict[str, Any]) -> str:
-        """Texte de recherche : nom + chemins (même s'ils ne sont pas affichés)."""
+        """Texte de recherche : nom + tags + chemins (même s'ils ne sont pas affichés)."""
         parts = [
             name,
             str(info.get("local_save_path") or ""),
             str(info.get("exe_path") or ""),
+            *ConfigManager.normalize_tags(info.get("tags")),
             *ConfigManager.game_save_mirrors(info),
             *ConfigManager.game_extra_exes(info),
         ]
@@ -1013,30 +1110,34 @@ class MainWindow(QMainWindow):
     def _render_linked_games(self, installed: dict[str, Any], catalog_games: dict) -> None:
         self._add_section(tr("main.section_linked"))
         if not installed:
-            empty = QLabel(tr("main.empty_linked"))
-            empty.setObjectName("mutedLabel")
-            self.list_layout.addWidget(empty)
+            self.list_layout.addWidget(self._list_muted_label(tr("main.empty_linked")))
             return
 
         entries: list[tuple[str, str, str, dict[str, Any]]] = []
         for game_id, info in installed.items():
-            name = str(catalog_games.get(game_id, {}).get("name") or game_id)
+            catalog_info = catalog_games.get(game_id) or {}
+            name = str(catalog_info.get("name") or game_id)
             status = self._game_status_key(game_id)
             if not self._status_matches_filter(status):
+                continue
+            if not self._tag_matches_filter(info, catalog_info):
                 continue
             if not self._name_matches_filter(self._linked_search_blob(name, info)):
                 continue
             entries.append((game_id, name, status, info))
 
         if not entries:
-            empty = QLabel(tr("main.filter_empty"))
-            empty.setObjectName("mutedLabel")
-            self.list_layout.addWidget(empty)
+            self.list_layout.addWidget(self._list_muted_label(tr("main.filter_empty")))
             return
 
+        host = self.list_host
         for game_id, name, status, info in self._sorted_entries(entries):
+            catalog_info = catalog_games.get(game_id) or {}
+            subtitle = self._linked_card_subtitle(game_id, info, catalog_info)
             actions = [
+                (tr(_I18N_LAUNCH), "", lambda gid=game_id: self._launch_game(gid)),
                 (tr("main.sync"), "primaryButton", lambda gid=game_id: self._sync_game(gid)),
+                (tr("main.archives"), "", lambda gid=game_id: self._open_archives(gid)),
                 (tr("main.edit"), "", lambda gid=game_id: self._edit_game(gid)),
                 (tr("main.remove"), "dangerButton", lambda gid=game_id: self._unlink_game(gid)),
             ]
@@ -1044,9 +1145,10 @@ class MainWindow(QMainWindow):
             card = GameCard(
                 game_id,
                 name,
-                "",
+                subtitle,
                 status,
                 actions,
+                host,
                 icon=icon_for_game(
                     title=name,
                     exe_path=exe_path,
@@ -1059,28 +1161,30 @@ class MainWindow(QMainWindow):
     def _render_cloud_games(self) -> None:
         self._add_section(tr("main.section_cloud"))
         if not self.unlinked:
-            empty = QLabel(tr("main.empty_cloud"))
-            empty.setObjectName("mutedLabel")
-            self.list_layout.addWidget(empty)
+            self.list_layout.addWidget(self._list_muted_label(tr("main.empty_cloud")))
             return
 
         entries: list[tuple[str, str, str, dict[str, Any]]] = []
         for game_id, info in self.unlinked.items():
             name = str(info.get("name") or game_id)
             status = "unlinked"
-            search_blob = f"{name}\n{info.get('save_template_path') or ''}"
+            tags = ConfigManager.normalize_tags(info.get("tags"))
+            search_blob = f"{name}\n{info.get('save_template_path') or ''}\n" + "\n".join(
+                tags
+            )
             if not self._status_matches_filter(status):
+                continue
+            if not self._tag_matches_filter({}, info):
                 continue
             if not self._name_matches_filter(search_blob):
                 continue
             entries.append((game_id, name, status, info))
 
         if not entries:
-            empty = QLabel(tr("main.filter_empty"))
-            empty.setObjectName("mutedLabel")
-            self.list_layout.addWidget(empty)
+            self.list_layout.addWidget(self._list_muted_label(tr("main.filter_empty")))
             return
 
+        host = self.list_host
         for game_id, name, status, info in self._sorted_entries(entries):
             actions = [
                 (
@@ -1095,11 +1199,13 @@ class MainWindow(QMainWindow):
                 "",
                 status,
                 actions,
+                host,
                 icon=icon_for_game(title=name),
             )
             self.list_layout.addWidget(card)
 
     def _render_lists(self) -> None:
+        self._populate_tag_filter()
         self._clear_list()
         installed = self.config.get_installed_games()
         catalog_games = self.catalog.get("games", {})
@@ -1141,6 +1247,42 @@ class MainWindow(QMainWindow):
         finally:
             self._end_modal("settings")
 
+    def _publish_data_from_dialog(self, dialog: GameDialog) -> dict[str, Any]:
+        """Résout game_id (réutilisation catalogue) + payload PublishGameWorker."""
+        from core.catalog_service import CatalogService
+
+        preview = dialog.result_data(existing_ids=[])
+        template, _ = CatalogService.build_template_from_local(
+            preview["local_save_path"]
+        )
+        reuse_id = CatalogService.find_game_id_by_template(
+            self.catalog.get("games") or {}, template
+        )
+        existing = set(self.config.get_installed_games().keys()) | set(
+            self.catalog.get("games", {}).keys()
+        )
+        return dialog.result_data(existing_ids=existing, game_id=reuse_id)
+
+    def _start_publish_worker(self, data: dict[str, Any]) -> None:
+        self.statusBar().showMessage("Publication du jeu…")
+        worker = PublishGameWorker(
+            config=self.config,
+            game_id=data["game_id"],
+            name=data["name"],
+            exe_path=data["exe_path"],
+            local_save_path=data["local_save_path"],
+            upload_now=data["upload_now"],
+            local_save_mirrors=data.get("local_save_mirrors") or [],
+            extra_exes=data.get("extra_exes") or [],
+            icon_path=str(data.get("icon_path") or ""),
+            tags=data.get("tags") or [],
+        )
+        self._keep_worker(worker)
+        worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+        worker.finished_ok.connect(self._on_publish_ok)
+        worker.finished_error.connect(self._on_publish_error)
+        worker.start()
+
     def _add_game(self) -> None:
         if not self.config.active_user:
             QMessageBox.information(self, "Profil", "Définissez d'abord un utilisateur actif.")
@@ -1152,44 +1294,12 @@ class MainWindow(QMainWindow):
             dialog = GameDialog(self)
             if dialog.exec() != dialog.DialogCode.Accepted:
                 return
-            # Réutilise l'id catalogue si même template (évite death-stranding-2-2 après un échec)
-            from core.catalog_service import CatalogService
-
-            preview = dialog.result_data(existing_ids=[])
-            template, _ = CatalogService.build_template_from_local(
-                preview["local_save_path"]
-            )
-            reuse_id = CatalogService.find_game_id_by_template(
-                self.catalog.get("games") or {}, template
-            )
-            existing = set(self.config.get_installed_games().keys()) | set(
-                self.catalog.get("games", {}).keys()
-            )
-            data = dialog.result_data(
-                existing_ids=existing,
-                game_id=reuse_id,
-            )
-            self.statusBar().showMessage("Publication du jeu…")
-            worker = PublishGameWorker(
-                config=self.config,
-                game_id=data["game_id"],
-                name=data["name"],
-                exe_path=data["exe_path"],
-                local_save_path=data["local_save_path"],
-                upload_now=data["upload_now"],
-                local_save_mirrors=data.get("local_save_mirrors") or [],
-                extra_exes=data.get("extra_exes") or [],
-                icon_path=str(data.get("icon_path") or ""),
-            )
-            self._keep_worker(worker)
-            worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
-            worker.finished_ok.connect(self._on_publish_ok)
-            worker.finished_error.connect(lambda err: QMessageBox.critical(self, "Erreur", err))
-            worker.start()
+            self._start_publish_worker(self._publish_data_from_dialog(dialog))
         finally:
             self._end_modal("add_game")
 
     def _on_publish_ok(self, game_id: str) -> None:
+        append_event("publish", f"Jeu publié : {game_id}", game_id=game_id)
         self.statusBar().showMessage(f"Jeu publié : {game_id}")
         self.tray.showMessage("SlotKeeper", f"Jeu ajouté : {game_id}", QSystemTrayIcon.MessageIcon.Information, 2000)
         self.refresh_from_cloud(auto_conflicts=False)
@@ -1205,6 +1315,8 @@ class MainWindow(QMainWindow):
             return
         try:
             catalog_info = self.catalog.get("games", {}).get(game_id, {})
+            local_tags = ConfigManager.normalize_tags(game.get("tags"))
+            catalog_tags = ConfigManager.normalize_tags(catalog_info.get("tags"))
             dialog = GameDialog(
                 self,
                 name=str(catalog_info.get("name") or game_id),
@@ -1213,6 +1325,7 @@ class MainWindow(QMainWindow):
                 save_mirrors=ConfigManager.game_save_mirrors(game),
                 extra_exes=ConfigManager.game_extra_exes(game),
                 icon_path=str(game.get("icon_path") or ""),
+                tags=local_tags or catalog_tags,
                 edit_mode=True,
             )
             if dialog.exec() != dialog.DialogCode.Accepted:
@@ -1228,6 +1341,7 @@ class MainWindow(QMainWindow):
                 local_save_mirrors=data.get("local_save_mirrors") or [],
                 extra_exes=data.get("extra_exes") or [],
                 icon_path=str(data.get("icon_path") or ""),
+                tags=data.get("tags") or [],
                 update_catalog=self._can_connect(),
                 realign_mirrors=True,
             )
@@ -1322,7 +1436,36 @@ class MainWindow(QMainWindow):
         ):
             QMessageBox.information(self, "À jour", "Local et Cloud sont déjà synchronisés.")
             return
+        if not self._confirm_sync_diff(game_id, comparison):
+            return
         self._resolve_conflict(game_id, comparison)
+
+    def _confirm_sync_diff(self, game_id: str, comparison: dict[str, Any]) -> bool:
+        """Résumé taille / date / fichiers avant d'ouvrir le dialogue de sync."""
+        name = self._game_display_name(game_id)
+        local = comparison.get("local") or {}
+        cloud = comparison.get("cloud") or {}
+        body = tr(
+            "sync.diff_body",
+            name=name,
+            result=tr(f"status.{comparison.get('result')}")
+            if comparison.get("result") in STATUS_STYLES
+            else str(comparison.get("result") or "—"),
+            local_size=comparison.get("local_size_label") or "—",
+            local_mtime=comparison.get("local_mtime_label") or "—",
+            local_files=str(local.get("file_count") or 0),
+            cloud_size=comparison.get("cloud_size_label") or "—",
+            cloud_mtime=comparison.get("cloud_mtime_label") or "—",
+            cloud_files=str(cloud.get("file_count") or 0),
+        )
+        answer = QMessageBox.question(
+            self,
+            tr("sync.diff_title"),
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _resolve_conflict(self, game_id: str, comparison: dict[str, Any]) -> None:
         # Clé par jeu : évite deux conflits du même jeu ; la boucle auto ouvre un par un
@@ -1376,6 +1519,7 @@ class MainWindow(QMainWindow):
         self._syncing_games.discard(game_id)
         labels = {"uploaded": "Upload terminé", "downloaded": "Download terminé", "ignored": "Ignoré"}
         msg = f"{self._game_display_name(game_id)} — {labels.get(action, action)}"
+        append_event("sync", msg, game_id=game_id, level="info")
         self.statusBar().showMessage(msg)
         self.tray.showMessage("SlotKeeper", msg, QSystemTrayIcon.MessageIcon.Information, 2500)
         if not self._syncing_games:
@@ -1385,6 +1529,7 @@ class MainWindow(QMainWindow):
     def _on_sync_error(self, game_id: str, error: str) -> None:
         self._syncing_games.discard(game_id)
         self._render_lists()
+        append_event("sync", error, game_id=game_id, level="error")
         if not self._syncing_games:
             self._schedule_pending_update_flush(400)
         QMessageBox.critical(self, f"Erreur — {game_id}", error)
@@ -1446,6 +1591,182 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, name, f"Alignement des miroirs impossible : {exc}")
 
+    def _tag_matches_filter(
+        self, local_info: dict[str, Any], catalog_info: dict[str, Any]
+    ) -> bool:
+        needle = (self._list_filter_tag or "").strip().lower()
+        if not needle:
+            return True
+        tags = {
+            t.lower()
+            for t in ConfigManager.normalize_tags(local_info.get("tags"))
+            + ConfigManager.normalize_tags(catalog_info.get("tags"))
+        }
+        return needle in tags
+
+    def _linked_card_subtitle(
+        self,
+        game_id: str,
+        local_info: dict[str, Any],
+        catalog_info: dict[str, Any],
+    ) -> str:
+        comparison = self.comparisons.get(game_id) or {}
+        parts: list[str] = []
+        local_m = comparison.get("local_mtime_label") or "—"
+        cloud_m = comparison.get("cloud_mtime_label") or "—"
+        parts.append(tr("card.dates", local=local_m, cloud=cloud_m))
+        machine = str(catalog_info.get("last_synced_by") or "").strip()
+        if machine:
+            when = str(catalog_info.get("last_synced_at") or "").strip()
+            parts.append(
+                tr("card.machine", name=machine, when=when or "—")
+            )
+        tags = ConfigManager.normalize_tags(
+            local_info.get("tags")
+        ) or ConfigManager.normalize_tags(catalog_info.get("tags"))
+        if tags:
+            parts.append(tr("card.tags", tags=", ".join(tags)))
+        return " · ".join(parts)
+
+    def _launch_game(self, game_id: str) -> None:
+        game = self.config.get_game(game_id)
+        if not game:
+            return
+        exe = Path(str(game.get("exe_path") or ""))
+        if not exe.is_file():
+            QMessageBox.warning(self, tr(_I18N_LAUNCH), tr("launch.missing", path=str(exe)))
+            return
+        ok = QDesktopServices.openUrl(QUrl.fromLocalFile(str(exe.resolve())))
+        if not ok:
+            QMessageBox.warning(self, tr(_I18N_LAUNCH), tr("launch.failed", path=str(exe)))
+            return
+        self.statusBar().showMessage(tr("launch.started", name=self._game_display_name(game_id)))
+
+    def _open_journal(self) -> None:
+        if not self._begin_modal("journal"):
+            return
+        try:
+            JournalDialog(self).exec()
+        finally:
+            self._end_modal("journal")
+
+    def _open_archives(self, game_id: str) -> None:
+        if not self._can_connect():
+            QMessageBox.information(self, tr(_I18N_ARCHIVES_TITLE), tr("main.configure_sftp"))
+            return
+        if self._modal_busy():
+            return
+        self.statusBar().showMessage(tr("archives.loading"))
+        worker = ListArchivesWorker(self.config, game_id)
+        self._keep_worker(worker)
+        worker.finished_ok.connect(self._on_archives_listed)
+        worker.finished_error.connect(self._on_archives_error)
+        worker.start()
+
+    def _on_archives_error(self, game_id: str, error: str) -> None:
+        append_event("archives", error, game_id=game_id, level="error")
+        QMessageBox.critical(self, tr(_I18N_ARCHIVES_TITLE), error)
+
+    def _on_archives_listed(self, game_id: str, archives: list) -> None:
+        if not self._begin_modal(f"archives:{game_id}"):
+            return
+        try:
+            dialog = ArchivesDialog(self._game_display_name(game_id), archives, self)
+            if dialog.exec() != dialog.DialogCode.Accepted or not dialog.selected_name:
+                return
+            self.statusBar().showMessage(tr("archives.restoring"))
+            worker = RestoreArchiveWorker(
+                self.config, game_id, dialog.selected_name
+            )
+            self._keep_worker(worker)
+            worker.progress.connect(
+                lambda gid, msg: self.statusBar().showMessage(f"{gid}: {msg}")
+            )
+            worker.finished_ok.connect(self._on_archive_restored)
+            worker.finished_error.connect(self._on_archives_error)
+            worker.start()
+        finally:
+            self._end_modal(f"archives:{game_id}")
+
+    def _on_archive_restored(self, game_id: str, archive_name: str) -> None:
+        append_event(
+            "archives",
+            f"Restore OK: {archive_name}",
+            game_id=game_id,
+            level="info",
+        )
+        self.statusBar().showMessage(tr("archives.restored", name=archive_name))
+        self.refresh_from_cloud(auto_conflicts=False)
+
+    def _sync_attention_games(self) -> None:
+        if self._modal_busy() or self._attention_queue:
+            return
+        queue: list[str] = []
+        for game_id in self.config.get_installed_games():
+            status = self._game_status_key(game_id)
+            if status in _FILTER_ATTENTION and game_id not in self.running_games:
+                queue.append(game_id)
+        if not queue:
+            QMessageBox.information(
+                self, tr(_I18N_SYNC_ATTENTION), tr("main.sync_attention_empty")
+            )
+            return
+        self._attention_queue = queue
+        self.statusBar().showMessage(
+            tr("main.sync_attention_start", count=str(len(queue)))
+        )
+        self._pump_attention_queue()
+
+    def _pump_attention_queue(self) -> None:
+        while self._attention_queue:
+            if self._modal_busy() or self._syncing_games:
+                QTimer.singleShot(800, self._pump_attention_queue)
+                return
+            game_id = self._attention_queue.pop(0)
+            comparison = self.comparisons.get(game_id)
+            if not comparison:
+                continue
+            self._resolve_conflict(game_id, comparison)
+            QTimer.singleShot(600, self._pump_attention_queue)
+            return
+        self.statusBar().showMessage(tr("main.sync_attention_done"))
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls()]
+        event.acceptProposedAction()
+        if not paths:
+            return
+        if not self.config.active_user:
+            QMessageBox.information(self, "Profil", "Définissez d'abord un utilisateur actif.")
+            return
+        exe = next((p for p in paths if p.is_file() and p.suffix.lower() == ".exe"), None)
+        save = next((p for p in paths if p.is_dir() or (p.is_file() and p != exe)), None)
+        if not self._begin_modal("add_game"):
+            return
+        try:
+            dialog = GameDialog(
+                self,
+                exe_path=str(exe) if exe else "",
+                save_path=str(save) if save else "",
+            )
+            if exe:
+                dialog._apply_sidecar_suggestions(str(exe))
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            self._start_publish_worker(self._publish_data_from_dialog(dialog))
+        finally:
+            self._end_modal("add_game")
+
+    def _on_publish_error(self, error: str) -> None:
+        append_event("publish", error, level="error")
+        QMessageBox.critical(self, "Erreur", error)
+
     def _on_game_closed(self, game_id: str) -> None:
         from core.sync_engine import (
             collect_local_variants,
@@ -1456,6 +1777,9 @@ class MainWindow(QMainWindow):
         self.running_games.discard(game_id)
         self._render_lists()
         name = self._game_display_name(game_id)
+        if self._skip_sync_on_close:
+            self.statusBar().showMessage(tr("main.skip_sync_closed", name=name))
+            return
 
         game = self.config.get_game(game_id)
         all_paths = ConfigManager.game_all_save_paths(game)

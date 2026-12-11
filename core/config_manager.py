@@ -433,6 +433,28 @@ class ConfigManager:
         paths.extend(ConfigManager.game_extra_exes(game))
         return paths
 
+    @staticmethod
+    def normalize_tags(raw: Any) -> list[str]:
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            parts = [p.strip() for p in raw.replace(";", ",").split(",")]
+        elif isinstance(raw, (list, tuple)):
+            parts = [str(p).strip() for p in raw]
+        else:
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            key = part.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(part[:40])
+        return out[:12]
+
     def upsert_game(
         self,
         game_id: str,
@@ -442,12 +464,14 @@ class ConfigManager:
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
         icon_path: str | None = None,
+        tags: list[str] | None = None,
     ) -> None:
         user = user or self.active_user
         if not user:
             raise ValueError("Aucun utilisateur actif.")
         self.ensure_user(user)
         games = self.data["user_profiles"][user].setdefault("installed_games", {})
+        previous = games.get(game_id) or {}
         mirrors = self.normalize_save_mirrors(local_save_path, local_save_mirrors)
         exes = self.normalize_extra_exes(exe_path, extra_exes)
         entry: dict[str, Any] = {
@@ -461,6 +485,11 @@ class ConfigManager:
         stored_icon = persist_game_icon(game_id, str(icon_path or "").strip())
         if stored_icon:
             entry["icon_path"] = stored_icon
+        tag_list = self.normalize_tags(
+            tags if tags is not None else previous.get("tags")
+        )
+        if tag_list:
+            entry["tags"] = tag_list
         games[game_id] = entry
         self.save()
 

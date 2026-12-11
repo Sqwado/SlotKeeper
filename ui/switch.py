@@ -93,12 +93,12 @@ class SwitchRow(QWidget):
         layout.setContentsMargins(0, 2, 0, 2)
         layout.setSpacing(12)
 
-        self.label = QLabel(text)
+        self.label = QLabel(text, self)
         self.label.setWordWrap(True)
         self.label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.label, 1)
 
-        self.switch = Switch()
+        self.switch = Switch(self)
         layout.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def isChecked(self) -> bool:  # noqa: N802

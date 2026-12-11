@@ -85,10 +85,11 @@ class CatalogService:
         save_template_path: str,
         is_single_file: bool,
         machine_name: str,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
         catalog = self.read_catalog(username)
         existing = catalog.get("games", {}).get(game_id, {})
-        catalog["games"][game_id] = {
+        entry = {
             "name": name,
             "exe_name": exe_name,
             "save_template_path": save_template_path,
@@ -96,8 +97,40 @@ class CatalogService:
             "created_by": existing.get("created_by") or machine_name,
             "updated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        if existing.get("last_synced_by"):
+            entry["last_synced_by"] = existing["last_synced_by"]
+        if existing.get("last_synced_at"):
+            entry["last_synced_at"] = existing["last_synced_at"]
+        merged_tags = self.normalize_tags(
+            tags if tags is not None else existing.get("tags")
+        )
+        if merged_tags:
+            entry["tags"] = merged_tags
+        catalog["games"][game_id] = entry
         self.write_catalog(username, catalog)
         return catalog["games"][game_id]
+
+    @staticmethod
+    def normalize_tags(raw: Any) -> list[str]:
+        from core.config_manager import ConfigManager
+
+        return ConfigManager.normalize_tags(raw)
+
+    def mark_last_sync(
+        self,
+        username: str,
+        game_id: str,
+        machine_name: str,
+    ) -> None:
+        catalog = self.read_catalog(username)
+        games = catalog.setdefault("games", {})
+        entry = games.get(game_id)
+        if not isinstance(entry, dict):
+            return
+        entry["last_synced_by"] = machine_name
+        entry["last_synced_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        games[game_id] = entry
+        self.write_catalog(username, catalog)
 
     def remove_game_entry(self, username: str, game_id: str) -> None:
         catalog = self.read_catalog(username)

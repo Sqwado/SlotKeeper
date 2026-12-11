@@ -40,8 +40,8 @@ class SettingsDialog(QDialog):
         root.setSpacing(16)
 
         # --- SFTP ---
-        self.sftp_box = SectionFrame()
-        sftp_host = QWidget()
+        self.sftp_box = SectionFrame(parent=self)
+        sftp_host = QWidget(self.sftp_box)
         sftp_form = QFormLayout(sftp_host)
         sftp_form.setContentsMargins(0, 0, 0, 0)
         sftp_form.setSpacing(8)
@@ -99,8 +99,8 @@ class SettingsDialog(QDialog):
         root.addWidget(self.sftp_box)
 
         # --- Profil ---
-        self.profile_box = SectionFrame()
-        profile_host = QWidget()
+        self.profile_box = SectionFrame(parent=self)
+        profile_host = QWidget(self.profile_box)
         profile_form = QFormLayout(profile_host)
         profile_form.setContentsMargins(0, 0, 0, 0)
         self.active_user_edit = QLineEdit(config.active_user)
@@ -111,8 +111,8 @@ class SettingsDialog(QDialog):
         root.addWidget(self.profile_box)
 
         # --- Apparence ---
-        self.appearance_box = SectionFrame()
-        appearance_host = QWidget()
+        self.appearance_box = SectionFrame(parent=self)
+        appearance_host = QWidget(self.appearance_box)
         appearance_form = QFormLayout(appearance_host)
         appearance_form.setContentsMargins(0, 0, 0, 0)
         settings = config.app_settings
@@ -143,7 +143,7 @@ class SettingsDialog(QDialog):
         root.addWidget(self.appearance_box)
 
         # --- App ---
-        self.app_box = SectionFrame()
+        self.app_box = SectionFrame(parent=self)
 
         self.start_windows = SwitchRow()
         self.start_windows.setChecked(

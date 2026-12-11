@@ -130,7 +130,7 @@ class ConflictDialog(QDialog):
         path = str(variant.get("path") or "")
         if not path:
             return
-        frame = QFrame()
+        frame = QFrame(self)
         frame.setObjectName("metaPanel")
         frame.setFrameShape(QFrame.Shape.NoFrame)
         frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -138,12 +138,12 @@ class ConflictDialog(QDialog):
         row.setContentsMargins(10, 8, 10, 8)
         row.setSpacing(4)
 
-        radio = QRadioButton(path)
+        radio = QRadioButton(path, frame)
         radio.setEnabled(bool(variant.get("exists")))
         self._local_group.addButton(radio, index)
         row.addWidget(radio)
 
-        meta = QLabel(self._variant_meta_text(variant))
+        meta = QLabel(self._variant_meta_text(variant), frame)
         meta.setObjectName("mutedLabel")
         meta.setWordWrap(True)
         row.addWidget(meta)
@@ -158,14 +158,14 @@ class ConflictDialog(QDialog):
         root: QVBoxLayout,
         variants: list[dict[str, Any]],
     ) -> None:
-        label = QLabel("Versions locales")
+        label = QLabel("Versions locales", self)
         label.setStyleSheet("font-size: 14px; font-weight: 600;")
         root.addWidget(label)
 
-        scroll = QScrollArea()
+        scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setMaximumHeight(220)
-        container = QWidget()
+        container = QWidget(scroll)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -239,7 +239,7 @@ class ConflictDialog(QDialog):
         size: str,
         files: int,
     ) -> QFrame:
-        frame = QFrame()
+        frame = QFrame(self)
         frame.setObjectName("metaPanel")
         frame.setFrameShape(QFrame.Shape.NoFrame)
         frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -247,21 +247,21 @@ class ConflictDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(6)
 
-        head = QLabel(title)
+        head = QLabel(title, frame)
         head.setAlignment(Qt.AlignmentFlag.AlignCenter)
         head.setStyleSheet("font-size: 15px; font-weight: 600;")
         head.setAccessibleName(title)
         layout.addWidget(head)
 
         if not exists:
-            empty = QLabel(_NO_SAVE_LABEL)
+            empty = QLabel(_NO_SAVE_LABEL, frame)
             empty.setObjectName("mutedLabel")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setAccessibleName(_NO_SAVE_LABEL)
             layout.addWidget(empty)
         else:
             for text in (f"Date : {mtime}", f"Taille : {size}", f"Fichiers : {files}"):
-                label = QLabel(text)
+                label = QLabel(text, frame)
                 label.setAccessibleName(text)
                 layout.addWidget(label)
         return frame

@@ -248,7 +248,90 @@ class SyncActionWorker(QThread):
                 all_local_paths=all_paths,
                 preferred_local_path=self.preferred_local_path,
             )
+            if action in {"uploaded", "downloaded"}:
+                try:
+                    CatalogService(sftp).mark_last_sync(
+                        username, self.game_id, self.config.machine_name
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             self.finished_ok.emit(self.game_id, action)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(self.game_id, str(exc))
+        finally:
+            sftp.disconnect()
+
+
+class ListArchivesWorker(QThread):
+    finished_ok = Signal(str, list)  # game_id, archives
+    finished_error = Signal(str, str)
+
+    def __init__(self, config: ConfigManager, game_id: str) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            sftp.connect(connection_info_from_config(self.config))
+            username = self.config.active_user
+            if not username:
+                raise ValueError("Aucun profil utilisateur actif.")
+            items = SyncEngine(sftp).list_archives(username, self.game_id)
+            self.finished_ok.emit(self.game_id, items)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(self.game_id, str(exc))
+        finally:
+            sftp.disconnect()
+
+
+class RestoreArchiveWorker(QThread):
+    finished_ok = Signal(str, str)  # game_id, archive_name
+    finished_error = Signal(str, str)
+    progress = Signal(str, str)
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        game_id: str,
+        archive_name: str,
+        local_save_path: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.game_id = game_id
+        self.archive_name = archive_name
+        self.local_save_path = local_save_path
+
+    def run(self) -> None:
+        sftp = SftpService()
+        try:
+            sftp.connect(connection_info_from_config(self.config))
+            username = self.config.active_user
+            game = self.config.get_game(self.game_id, username)
+            local_path = self.local_save_path or (game or {}).get("local_save_path")
+            if not local_path:
+                raise ValueError("Chemin de sauvegarde local manquant.")
+            sync = SyncEngine(sftp)
+
+            def _progress(name: str, current: int, total: int) -> None:
+                self.progress.emit(self.game_id, f"{name} ({current}/{total})")
+
+            sync.restore_archive(
+                username,
+                self.game_id,
+                self.archive_name,
+                local_path,
+                keep_local_backup=bool(
+                    self.config.app_settings.get("keep_local_backup", True)
+                ),
+                progress=_progress,
+            )
+            CatalogService(sftp).mark_last_sync(
+                username, self.game_id, self.config.machine_name
+            )
+            self.finished_ok.emit(self.game_id, self.archive_name)
         except Exception as exc:  # noqa: BLE001
             self.finished_error.emit(self.game_id, str(exc))
         finally:
@@ -272,6 +355,7 @@ class UpdateGameWorker(QThread):
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
         icon_path: str = "",
+        tags: list[str] | None = None,
         *,
         update_catalog: bool = True,
         realign_mirrors: bool = True,
@@ -285,6 +369,7 @@ class UpdateGameWorker(QThread):
         self.local_save_mirrors = list(local_save_mirrors or [])
         self.extra_exes = list(extra_exes or [])
         self.icon_path = str(icon_path or "").strip()
+        self.tags = list(tags or [])
         self.update_catalog = update_catalog
         self.realign_mirrors = realign_mirrors
 
@@ -304,6 +389,7 @@ class UpdateGameWorker(QThread):
                 local_save_mirrors=self.local_save_mirrors,
                 extra_exes=self.extra_exes,
                 icon_path=self.icon_path,
+                tags=self.tags,
             )
 
             if self.realign_mirrors and self.local_save_mirrors:
@@ -337,6 +423,7 @@ class UpdateGameWorker(QThread):
                 save_template_path=template,
                 is_single_file=is_single,
                 machine_name=self.config.machine_name,
+                tags=self.tags,
             )
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001
@@ -363,6 +450,7 @@ class PublishGameWorker(QThread):
         local_save_mirrors: list[str] | None = None,
         extra_exes: list[str] | None = None,
         icon_path: str = "",
+        tags: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -373,6 +461,7 @@ class PublishGameWorker(QThread):
         self.local_save_mirrors = list(local_save_mirrors or [])
         self.extra_exes = list(extra_exes or [])
         self.icon_path = str(icon_path or "").strip()
+        self.tags = list(tags or [])
         self.upload_now = upload_now
 
     def run(self) -> None:
@@ -391,6 +480,7 @@ class PublishGameWorker(QThread):
                 local_save_mirrors=self.local_save_mirrors,
                 extra_exes=self.extra_exes,
                 icon_path=self.icon_path,
+                tags=self.tags,
             )
 
             info = connection_info_from_config(self.config)
@@ -407,6 +497,7 @@ class PublishGameWorker(QThread):
                 save_template_path=template,
                 is_single_file=is_single,
                 machine_name=self.config.machine_name,
+                tags=self.tags,
             )
 
             if self.upload_now:
@@ -419,6 +510,9 @@ class PublishGameWorker(QThread):
                     username=username,
                     max_archives=int(self.config.app_settings.get("max_remote_archives", 5)),
                     archive_existing=True,
+                )
+                catalog_svc.mark_last_sync(
+                    username, self.game_id, self.config.machine_name
                 )
                 if self.local_save_mirrors:
                     keep_backup = bool(

@@ -52,7 +52,7 @@ if str(ROOT) not in sys.path:
 
 _configure_qt_plugin_path()
 
-from PySide6.QtCore import QLockFile
+from PySide6.QtCore import QLockFile, Qt
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
@@ -128,6 +128,10 @@ def _setup_ipc(server: QLocalServer, window: MainWindow) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
+    # Évite les micro-fenêtres natives quand un enfant est créé avant reparentage.
+    QApplication.setAttribute(
+        Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True
+    )
     app = QApplication(sys.argv)
     app.setApplicationName("SlotKeeper")
     app.setOrganizationName("SlotKeeper")

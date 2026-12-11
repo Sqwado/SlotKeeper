@@ -2,6 +2,28 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.23 — 2026-12-11
+
+### Summary
+
+> - Sync / tags / archives / lancer / journal pour saves hors launchers ; plus de micro-fenêtres Qt au démarrage.
+
+### New
+
+#### Sync & multi-PC
+- Sync batch « À traiter », résumé taille/date avant sync, archives Cloud + restore
+- Option session « ne pas sync à la fermeture »
+- Dates local/cloud + machine de dernière sync sur les cartes ; tags + filtre
+
+#### UX
+- Lancer le jeu, journal d’événements local
+- DnD exe/save (fenêtre + dialogue), raccourcis AppData/Documents, suggestions sidecar près de l’exe
+
+### Fixed
+
+#### UI
+- Micro-fenêtres fantômes au démarrage / à l’enregistrement (widgets sans parent, listes de chemins)
+
 ## 1.0.22 — 2026-12-11
 
 ### Summary
