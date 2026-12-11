@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 # Bumpée par la CI à chaque tag vX.Y.Z (ne pas y mettre d'infos perso).
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 
 # Défaut figé dans le binaire (CI peut surcharger via SLOTKEEPER_GITHUB_REPO).
 _DEFAULT_GITHUB_REPO = "Sqwado/SlotKeeper"
@@ -29,8 +29,11 @@ def github_latest_update_json_url(repo: str | None = None) -> str:
 
 
 def parse_version(value: str) -> tuple[int, ...]:
-    """Parse 'v1.2.3' / '1.2.3' en tuple comparable."""
+    """Parse 'v1.2.3' / '1.2.3' en tuple comparable (ignore suffixe -rc / +meta)."""
     cleaned = value.strip().lstrip("vV")
+    for sep in ("-", "+"):
+        if sep in cleaned:
+            cleaned = cleaned.split(sep, 1)[0]
     parts: list[int] = []
     for chunk in cleaned.split("."):
         digits = "".join(ch for ch in chunk if ch.isdigit())

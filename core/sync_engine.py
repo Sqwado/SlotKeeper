@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.config_manager import expand_env_path
-from core.sftp_service import PathMetadata, SftpService
+from core.sftp_service import PathMetadata, SftpService, content_signature
+
+# Noms exclus du contenu « save active » à la racine d'un jeu
+_ROOT_EXCLUDED = frozenset({"archive", "data"})
 
 
 class SyncDecision(str, Enum):
@@ -49,28 +52,40 @@ def collect_local_metadata(local_path: str) -> PathMetadata:
 
     meta.exists = True
     meta.is_file = path.is_file()
+    entries: list[tuple[str, int]] = []
 
     if path.is_file():
+        try:
+            st = path.stat()
+        except OSError:
+            return meta
         meta.file_count = 1
-        meta.total_size = path.stat().st_size
-        meta.latest_mtime = path.stat().st_mtime
+        meta.total_size = st.st_size
+        meta.latest_mtime = st.st_mtime
+        meta.content_sig = content_signature([(path.name, st.st_size)])
         return meta
 
     latest = 0.0
     count = 0
     size = 0
     for file_path in path.rglob("*"):
-        if not file_path.is_file():
+        try:
+            if not file_path.is_file():
+                continue
+            st = file_path.stat()
+        except OSError:
             continue
         count += 1
-        st = file_path.stat()
         size += st.st_size
         if st.st_mtime > latest:
             latest = st.st_mtime
+        rel = file_path.relative_to(path).as_posix()
+        entries.append((rel, st.st_size))
 
     meta.file_count = count
     meta.total_size = size
     meta.latest_mtime = latest
+    meta.content_sig = content_signature(entries)
     return meta
 
 
@@ -135,19 +150,17 @@ class SyncEngine:
         game_dir = self.sftp.game_dir_path(username, game_id).rstrip("/")
         if remote_path.rstrip("/") != game_dir:
             return self.sftp.collect_metadata(remote_path)
-        return self._metadata_excluding_names(remote_path, {"archive"})
+        return self._metadata_excluding_names(remote_path, set(_ROOT_EXCLUDED) - {"data"})
 
     @staticmethod
     def _metadata_equal(a: PathMetadata, b: PathMetadata) -> bool:
-        """Égalité sur empreinte contenu (nb fichiers + taille).
-
-        Le mtime n'est plus bloquant : après un download Cloud les dates locales
-        divergaient souvent du SFTP (même save) → faux « Différences détectées ».
-        """
+        """Égalité sur empreinte contenu (chemins + tailles), pas seulement totaux."""
         if a.file_count != b.file_count:
             return False
         if a.total_size != b.total_size:
             return False
+        if a.content_sig and b.content_sig:
+            return a.content_sig == b.content_sig
         return True
 
     def upload_local_to_cloud(
@@ -167,22 +180,39 @@ class SyncEngine:
         remote_archive = self.sftp.game_archive_path(username, game_id)
         game_dir = self.sftp.game_dir_path(username, game_id)
 
-        if archive_existing:
-            self._archive_existing_cloud_save(
-                game_dir=game_dir,
-                remote_data=remote_data,
-                remote_archive=remote_archive,
-                max_archives=max_archives,
-            )
+        # Upload atomique : staging → archive ancien data/ → promote
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+        remote_tmp = f"{remote_data.rstrip('/')}.tmp-{stamp}"
 
-        if local.is_file():
-            self.sftp.ensure_remote_dir(remote_data)
-            remote_file = f"{remote_data.rstrip('/')}/{local.name}"
-            self.sftp.upload_path(str(local), remote_file, progress=progress)
-        else:
-            if self.sftp.exists(remote_data):
+        if self.sftp.exists(remote_tmp):
+            self.sftp.remove_path(remote_tmp)
+
+        try:
+            if local.is_file():
+                self.sftp.ensure_remote_dir(remote_tmp)
+                remote_file = f"{remote_tmp.rstrip('/')}/{local.name}"
+                self.sftp.upload_path(str(local), remote_file, progress=progress)
+            else:
+                self.sftp.upload_path(str(local), remote_tmp, progress=progress)
+
+            if archive_existing:
+                self._archive_existing_cloud_save(
+                    game_dir=game_dir,
+                    remote_data=remote_data,
+                    remote_archive=remote_archive,
+                    max_archives=max_archives,
+                )
+            elif self.sftp.exists(remote_data):
                 self.sftp.remove_path(remote_data)
-            self.sftp.upload_path(str(local), remote_data, progress=progress)
+
+            self.sftp.rename(remote_tmp, remote_data)
+        except Exception:
+            if self.sftp.exists(remote_tmp):
+                try:
+                    self.sftp.remove_path(remote_tmp)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
 
     def _archive_existing_cloud_save(
         self,
@@ -192,7 +222,7 @@ class SyncEngine:
         max_archives: int,
     ) -> None:
         """Archive data/ ou, à défaut, le contenu legacy à la racine du jeu."""
-        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         dest = f"{remote_archive.rstrip('/')}/{stamp}"
 
         if self.sftp.exists(remote_data) and (
@@ -203,13 +233,12 @@ class SyncEngine:
             self._prune_archives(remote_archive, max_archives)
             return
 
-        # Legacy : fichiers directement sous games/<id>/ (hors archive/ et data/)
         if not self.sftp.exists(game_dir):
             return
         root_names = [
             n
             for n in self.sftp.listdir(game_dir)
-            if n.lower() not in {"archive", "data"}
+            if n.lower() not in _ROOT_EXCLUDED
         ]
         if not root_names:
             return
@@ -231,6 +260,7 @@ class SyncEngine:
         latest = 0.0
         count = 0
         size = 0
+        entries: list[tuple[str, int]] = []
         any_entry = False
         for name in self.sftp.listdir(remote_dir):
             if name.lower() in excluded_l:
@@ -240,18 +270,23 @@ class SyncEngine:
             child_meta = self.sftp.collect_metadata(child)
             if child_meta.is_file:
                 count += 1
-                size += int(child_meta.total_size or 0)
+                sz = int(child_meta.total_size or 0)
+                size += sz
                 latest = max(latest, float(child_meta.latest_mtime or 0))
+                entries.append((name, sz))
             else:
                 count += int(child_meta.file_count or 0)
                 size += int(child_meta.total_size or 0)
                 latest = max(latest, float(child_meta.latest_mtime or 0))
+                for rel, sz in self.sftp.list_file_entries(child):
+                    entries.append((f"{name}/{rel}", sz))
         if not any_entry and count == 0:
             return meta
         meta.exists = count > 0
         meta.file_count = count
         meta.total_size = size
         meta.latest_mtime = latest
+        meta.content_sig = content_signature(entries)
         return meta
 
     def resolve_remote_save_path(self, username: str, game_id: str) -> str | None:
@@ -265,12 +300,10 @@ class SyncEngine:
         if self.sftp.exists(remote_data) and self.sftp.listdir(remote_data):
             return remote_data
 
-        # Fichiers directement sous games/<id>/ (hors archive/)
         if self.sftp.exists(game_dir):
-            root_meta = self._metadata_excluding_names(game_dir, {"archive", "data"})
+            root_meta = self._metadata_excluding_names(game_dir, set(_ROOT_EXCLUDED))
             if root_meta.exists and root_meta.file_count > 0:
                 return game_dir
-            # data/ vide mais présent : ignorer ; les fichiers utiles sont ailleurs
 
         archive_root = f"{game_dir.rstrip('/')}/archive"
         if not self.sftp.exists(archive_root):
@@ -292,6 +325,7 @@ class SyncEngine:
         username: str,
         keep_local_backup: bool = True,
         progress: ProgressCallback | None = None,
+        is_single_file: bool | None = None,
     ) -> None:
         remote_data = self.resolve_remote_save_path(username, game_id)
         if not remote_data:
@@ -318,48 +352,72 @@ class SyncEngine:
         game_dir = self.sftp.game_dir_path(username, game_id)
         from_game_root = remote_data.rstrip("/") == game_dir.rstrip("/")
 
+        # Mémoriser le type AVANT toute suppression (H2)
+        was_file = local.is_file() if local.exists() else None
+        if is_single_file is not None:
+            prefer_as_file = bool(is_single_file)
+        elif was_file is not None:
+            prefer_as_file = was_file
+        else:
+            prefer_as_file = bool(local.suffix)
+
         if local.exists() and keep_local_backup:
             self._backup_local(local)
 
-        if local.exists():
-            if local.is_file():
-                local.unlink()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        staging = local.parent / f".slotkeeper_dl_{local.name}_{stamp}"
+        if staging.exists():
+            if staging.is_file():
+                staging.unlink()
             else:
-                shutil.rmtree(local)
+                shutil.rmtree(staging)
 
-        # Fichier unique stocké tel quel
-        if cloud_meta.is_file:
-            local.parent.mkdir(parents=True, exist_ok=True)
-            self.sftp.download_path(remote_data, str(local), progress=progress)
-            return
+        try:
+            # Racine jeu : préférer data/ si présent
+            if from_game_root:
+                data_path = f"{remote_data.rstrip('/')}/data"
+                if self.sftp.exists(data_path) and self._remote_has_files(data_path):
+                    remote_data = data_path
+                    from_game_root = False
+                    cloud_meta = self.sftp.collect_metadata(remote_data)
 
-        # Racine jeu avec un vrai data/ : préférer data/
-        if from_game_root:
-            data_path = f"{remote_data.rstrip('/')}/data"
-            if self.sftp.exists(data_path) and self._remote_has_files(data_path):
-                remote_data = data_path
-                from_game_root = False
-                cloud_meta = self.sftp.collect_metadata(remote_data)
+            if cloud_meta.is_file:
+                staging.parent.mkdir(parents=True, exist_ok=True)
+                self.sftp.download_path(remote_data, str(staging), progress=progress)
+            else:
+                listing = [
+                    name
+                    for name in self.sftp.listdir(remote_data)
+                    if not (from_game_root and name.lower() in _ROOT_EXCLUDED)
+                ]
+                if prefer_as_file and len(listing) == 1:
+                    staging.parent.mkdir(parents=True, exist_ok=True)
+                    remote_file = f"{remote_data.rstrip('/')}/{listing[0]}"
+                    self.sftp.download_path(remote_file, str(staging), progress=progress)
+                else:
+                    staging.mkdir(parents=True, exist_ok=True)
+                    if from_game_root:
+                        self._download_game_root(remote_data, str(staging), progress=progress)
+                    else:
+                        self.sftp.download_path(remote_data, str(staging), progress=progress)
 
-        listing = [
-            name
-            for name in self.sftp.listdir(remote_data)
-            if not (from_game_root and name.lower() in {"archive", "data"})
-        ]
-
-        # Dossier existant avec un point dans le nom ≠ fichier (ne pas se fier à suffix)
-        as_single_file = local.is_file() if local.exists() else bool(local.suffix)
-        if as_single_file and len(listing) == 1:
-            local.parent.mkdir(parents=True, exist_ok=True)
-            remote_file = f"{remote_data.rstrip('/')}/{listing[0]}"
-            self.sftp.download_path(remote_file, str(local), progress=progress)
-            return
-
-        local.mkdir(parents=True, exist_ok=True)
-        if from_game_root:
-            self._download_game_root(remote_data, str(local), progress=progress)
-        else:
-            self.sftp.download_path(remote_data, str(local), progress=progress)
+            # Remplacement atomique une fois le staging complet
+            if local.exists():
+                if local.is_file():
+                    local.unlink()
+                else:
+                    shutil.rmtree(local)
+            staging.replace(local)
+        except Exception:
+            if staging.exists():
+                try:
+                    if staging.is_file():
+                        staging.unlink()
+                    else:
+                        shutil.rmtree(staging)
+                except OSError:
+                    pass
+            raise
 
     def _download_game_root(
         self,
@@ -375,7 +433,6 @@ class SyncEngine:
             for n in self.sftp.listdir(remote_game_dir)
             if n.lower() != "archive"
         ]
-        # Si data/ a du contenu, ne prendre que data/
         if any(n.lower() == "data" for n in names):
             data_path = f"{remote_game_dir.rstrip('/')}/data"
             if self._remote_has_files(data_path):
@@ -400,6 +457,7 @@ class SyncEngine:
         keep_local_backup: bool = True,
         max_archives: int = 5,
         progress: ProgressCallback | None = None,
+        is_single_file: bool | None = None,
     ) -> str:
         if decision == SyncDecision.IGNORE:
             return "ignored"
@@ -420,28 +478,56 @@ class SyncEngine:
                 username=username,
                 keep_local_backup=keep_local_backup,
                 progress=progress,
+                is_single_file=is_single_file,
             )
             return "downloaded"
         return "ignored"
 
     def _prune_archives(self, archive_root: str, max_archives: int) -> None:
-        if max_archives <= 0:
+        # 0 = purger toutes les archives ; <0 = ne jamais purger
+        if max_archives < 0:
             return
         entries = sorted(self.sftp.listdir(archive_root), reverse=True)
         for old in entries[max_archives:]:
             self.sftp.remove_path(f"{archive_root.rstrip('/')}/{old}")
 
     @staticmethod
-    def _backup_local(local: Path) -> None:
-        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    def _backup_local(local: Path, keep: int = 3) -> None:
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         if local.is_file():
             backup = local.with_name(f"{local.name}_backup_local_{stamp}")
             shutil.copy2(local, backup)
+            pattern = f"{local.name}_backup_local_"
+            siblings = sorted(
+                (p for p in local.parent.glob(f"{local.name}_backup_local_*") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in siblings[keep:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            _ = pattern
         else:
             backup = local.parent / f"{local.name}_backup_local_{stamp}"
             if backup.exists():
                 shutil.rmtree(backup)
             shutil.copytree(local, backup)
+            siblings = sorted(
+                (
+                    p
+                    for p in local.parent.glob(f"{local.name}_backup_local_*")
+                    if p.is_dir()
+                ),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in siblings[keep:]:
+                try:
+                    shutil.rmtree(old)
+                except OSError:
+                    pass
 
     @staticmethod
     def comparison_to_dict(comparison: SyncComparison) -> dict[str, Any]:

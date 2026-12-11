@@ -17,7 +17,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.config_manager import expand_env_path, normalize_to_template, slugify_game_id
+from core.config_manager import (
+    expand_env_path,
+    normalize_to_template,
+    unique_game_id,
+)
 from ui.i18n import tr
 from ui.switch import SwitchRow
 
@@ -138,13 +142,13 @@ class GameDialog(QDialog):
             return
         self.accept()
 
-    def result_data(self) -> dict:
+    def result_data(self, existing_ids: set[str] | list[str] | None = None) -> dict:
         name = self.name_edit.text().strip()
         exe_path = self.exe_edit.text().strip()
         save_path = self.save_edit.text().strip()
         return {
             "name": name,
-            "game_id": slugify_game_id(name),
+            "game_id": unique_game_id(name, existing_ids or []),
             "exe_path": exe_path,
             "local_save_path": save_path,
             "upload_now": self.upload_check.isChecked(),

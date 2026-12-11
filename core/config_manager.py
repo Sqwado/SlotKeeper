@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import socket
+import threading
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "SlotKeeper"
 CONFIG_FILENAME = "local_machine.json"
+
+logger = logging.getLogger("slotkeeper.config")
 
 ENV_VARS = (
     "LOCALAPPDATA",
@@ -48,6 +52,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "user_profiles": {},
 }
+
+_SAVE_LOCK = threading.Lock()
 
 
 def get_config_path() -> Path:
@@ -113,6 +119,19 @@ def slugify_game_id(name: str) -> str:
     return slug or "game"
 
 
+def unique_game_id(name: str, existing: set[str] | list[str]) -> str:
+    """Slug unique — évite les collisions (noms non latins → « game », doublons)."""
+    base = slugify_game_id(name)
+    taken = {e.lower() for e in existing}
+    if base.lower() not in taken:
+        return base
+    for index in range(2, 10_000):
+        candidate = f"{base}-{index}"
+        if candidate.lower() not in taken:
+            return candidate
+    return f"{base}-{os.getpid()}"
+
+
 class ConfigManager:
     """Gestionnaire de configuration locale (local_machine.json)."""
 
@@ -123,9 +142,31 @@ class ConfigManager:
 
     def load(self) -> dict[str, Any]:
         if self.path.exists():
-            with self.path.open("r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-            self.data = self._merge_defaults(loaded)
+            try:
+                with self.path.open("r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                self.data = self._merge_defaults(loaded)
+            except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+                logger.error("Config corrompue (%s) — restauration", exc)
+                backup = self.path.with_suffix(".json.bak")
+                try:
+                    if self.path.exists():
+                        self.path.replace(backup)
+                except OSError:
+                    pass
+                if backup.exists():
+                    try:
+                        with backup.open("r", encoding="utf-8") as handle:
+                            loaded = json.load(handle)
+                        self.data = self._merge_defaults(loaded)
+                        self.save()
+                        return self.data
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.data = deepcopy(DEFAULT_CONFIG)
+                if not self.data["machine_name"]:
+                    self.data["machine_name"] = socket.gethostname()
+                self.save()
         else:
             self.data = deepcopy(DEFAULT_CONFIG)
             if not self.data["machine_name"]:
@@ -135,8 +176,21 @@ class ConfigManager:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as handle:
-            json.dump(self.data, handle, indent=2, ensure_ascii=False)
+        payload = json.dumps(self.data, indent=2, ensure_ascii=False) + "\n"
+        tmp = self.path.with_suffix(".json.tmp")
+        with _SAVE_LOCK:
+            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Backup de la version précédente
+            if self.path.exists():
+                bak = self.path.with_suffix(".json.bak")
+                try:
+                    self.path.replace(bak)
+                except OSError:
+                    pass
+            os.replace(tmp, self.path)
 
     def _merge_defaults(self, loaded: dict[str, Any]) -> dict[str, Any]:
         merged = deepcopy(DEFAULT_CONFIG)
@@ -161,9 +215,10 @@ class ConfigManager:
 
     @active_user.setter
     def active_user(self, value: str) -> None:
-        self.data["active_user"] = value.strip()
-        if value and value not in self.data["user_profiles"]:
-            self.data["user_profiles"][value] = {"installed_games": {}}
+        cleaned = value.strip()
+        self.data["active_user"] = cleaned
+        if cleaned and cleaned not in self.data["user_profiles"]:
+            self.data["user_profiles"][cleaned] = {"installed_games": {}}
         self.save()
 
     @property

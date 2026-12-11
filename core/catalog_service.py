@@ -38,12 +38,31 @@ class CatalogService:
         self.ensure_user_structure(username)
         path = self.sftp.catalog_path(username)
         raw = self.sftp.read_text(path)
-        data = json.loads(raw) if raw.strip() else {"user": username, "games": {}}
+        if not raw.strip():
+            # Concurrent write possible — ne pas traiter comme catalogue valide
+            return {"user": username, "games": {}, "_empty_read": True}
+        data = json.loads(raw)
         data.setdefault("user", username)
         data.setdefault("games", {})
         return data
 
     def write_catalog(self, username: str, catalog: dict[str, Any]) -> None:
+        # Refuse d'écraser un catalogue réel avec un snapshot vide issu d'une lecture foireuse
+        if catalog.pop("_empty_read", False):
+            raise RuntimeError(
+                "Catalogue distant temporairement illisible — réessayez dans un instant."
+            )
+        if not catalog.get("games") and self.sftp.exists(self.sftp.catalog_path(username)):
+            current = self.sftp.read_text(self.sftp.catalog_path(username))
+            if current.strip():
+                try:
+                    existing = json.loads(current)
+                    if existing.get("games"):
+                        raise RuntimeError(
+                            "Refus d'écrire un catalogue vide par-dessus un catalogue non vide."
+                        )
+                except json.JSONDecodeError:
+                    pass
         path = self.sftp.catalog_path(username)
         payload = json.dumps(catalog, indent=2, ensure_ascii=False)
         self.sftp.write_text(path, payload)
@@ -179,9 +198,8 @@ class CatalogService:
     def create_local_save_path(target: str, is_single_file: bool) -> str:
         path = Path(expand_env_path(target))
         if is_single_file:
+            # Ne jamais créer un fichier save vide (crash jeux / upload 0 octet)
             path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists():
-                path.touch()
         else:
             path.mkdir(parents=True, exist_ok=True)
         return str(path)

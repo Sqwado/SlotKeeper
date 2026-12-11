@@ -71,12 +71,26 @@ class ConnectAndRefreshWorker(QThread):
 
             for game_id, local_info in installed.items():
                 self.progress.emit(f"Comparaison : {game_id}")
-                comparison = sync.compare(
-                    game_id=game_id,
-                    local_save_path=local_info["local_save_path"],
-                    username=username,
-                )
-                comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
+                try:
+                    comparison = sync.compare(
+                        game_id=game_id,
+                        local_save_path=local_info["local_save_path"],
+                        username=username,
+                    )
+                    comparisons[game_id] = SyncEngine.comparison_to_dict(comparison)
+                except Exception as exc:  # noqa: BLE001
+                    comparisons[game_id] = {
+                        "game_id": game_id,
+                        "result": "different",
+                        "error": str(exc),
+                        "local": {},
+                        "cloud": {},
+                        "local_size_label": "—",
+                        "cloud_size_label": "—",
+                        "local_mtime_label": "—",
+                        "cloud_mtime_label": "—",
+                    }
+                    self.progress.emit(f"Erreur {game_id} : {exc}")
 
             unlinked = catalog_svc.get_unlinked_games(username, installed.keys())
             for game_id, info in unlinked.items():
@@ -108,12 +122,14 @@ class SyncActionWorker(QThread):
         game_id: str,
         decision: SyncDecision,
         local_save_path: str | None = None,
+        is_single_file: bool | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.game_id = game_id
         self.decision = decision
         self.local_save_path = local_save_path
+        self.is_single_file = is_single_file
 
     def run(self) -> None:
         sftp = SftpService()
@@ -150,6 +166,7 @@ class SyncActionWorker(QThread):
                 keep_local_backup=bool(settings.get("keep_local_backup", True)),
                 max_archives=int(settings.get("max_remote_archives", 5)),
                 progress=_progress,
+                is_single_file=self.is_single_file,
             )
             self.finished_ok.emit(self.game_id, action)
         except Exception as exc:  # noqa: BLE001

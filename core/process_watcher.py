@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import time
+import threading
 from enum import Enum
 from pathlib import Path
 
@@ -28,6 +28,8 @@ class ProcessWatcher(QThread):
         self.poll_interval = poll_interval
         self.close_grace_seconds = close_grace_seconds
         self._running = False
+        self._stop_event = threading.Event()
+        self._games_lock = threading.Lock()
         # game_id -> {"exe_path": str, "exe_name": str}
         self._games: dict[str, dict[str, str]] = {}
         self._states: dict[str, GameProcessState] = {}
@@ -38,36 +40,41 @@ class ProcessWatcher(QThread):
 
         games[game_id] = {"exe_path": "...", "exe_name": "Game.exe"}
         """
-        self._games = dict(games)
-        for game_id in games:
-            self._states.setdefault(game_id, GameProcessState.IDLE)
-        # Nettoyer les états obsolètes
-        obsolete = [gid for gid in self._states if gid not in games]
-        for gid in obsolete:
-            self._states.pop(gid, None)
-            self._lock_games.discard(gid)
+        with self._games_lock:
+            self._games = dict(games)
+            for game_id in games:
+                self._states.setdefault(game_id, GameProcessState.IDLE)
+            obsolete = [gid for gid in self._states if gid not in games]
+            for gid in obsolete:
+                self._states.pop(gid, None)
+                self._lock_games.discard(gid)
 
     def is_game_running(self, game_id: str) -> bool:
-        return self._states.get(game_id) == GameProcessState.RUNNING
+        with self._games_lock:
+            return self._states.get(game_id) == GameProcessState.RUNNING
 
     def locked_games(self) -> set[str]:
-        return set(self._lock_games)
+        with self._games_lock:
+            return set(self._lock_games)
 
     def stop(self) -> None:
         self._running = False
+        self._stop_event.set()
 
     def run(self) -> None:
         self._running = True
-        while self._running:
+        self._stop_event.clear()
+        while self._running and not self._stop_event.is_set():
             try:
                 self._scan_once()
             except Exception:
-                # Ne jamais faire planter le watcher
                 pass
-            time.sleep(self.poll_interval)
+            self._stop_event.wait(self.poll_interval)
 
     def _scan_once(self) -> None:
-        if not self._games:
+        with self._games_lock:
+            games_snapshot = dict(self._games)
+        if not games_snapshot:
             return
 
         running_names: set[str] = set()
@@ -85,38 +92,40 @@ class ProcessWatcher(QThread):
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
 
-        for game_id, meta in list(self._games.items()):
+        for game_id, meta in games_snapshot.items():
             exe_path = (meta.get("exe_path") or "").strip()
             exe_name = (meta.get("exe_name") or "").strip()
             if not exe_name and exe_path:
                 exe_name = Path(exe_path).name
 
-            is_running = False
-            if exe_path and str(Path(exe_path)).lower() in running_paths:
-                is_running = True
-            elif exe_name and exe_name.lower() in running_names:
-                is_running = True
-
-            previous = self._states.get(game_id, GameProcessState.IDLE)
-
-            if is_running:
-                if previous != GameProcessState.RUNNING:
-                    self._states[game_id] = GameProcessState.RUNNING
-                    self._lock_games.add(game_id)
-                    self.status_changed.emit(game_id, GameProcessState.RUNNING.value)
-                    self.game_started.emit(game_id)
+            # Préférer le chemin complet (évite faux positifs game.exe / launcher.exe)
+            if exe_path:
+                is_running = str(Path(exe_path)).lower() in running_paths
+            elif exe_name:
+                is_running = exe_name.lower() in running_names
             else:
-                if previous == GameProcessState.RUNNING:
-                    self._states[game_id] = GameProcessState.CLOSED
-                    self.status_changed.emit(game_id, GameProcessState.CLOSED.value)
-                    # Grâce pour libérer les verrous fichiers Windows
-                    time.sleep(self.close_grace_seconds)
-                    if not self._running:
-                        return
-                    self._lock_games.discard(game_id)
-                    self.game_closed.emit(game_id)
-                    self._states[game_id] = GameProcessState.IDLE
-                    self.status_changed.emit(game_id, GameProcessState.IDLE.value)
-                elif previous != GameProcessState.IDLE:
-                    self._states[game_id] = GameProcessState.IDLE
-                    self.status_changed.emit(game_id, GameProcessState.IDLE.value)
+                is_running = False
+
+            with self._games_lock:
+                previous = self._states.get(game_id, GameProcessState.IDLE)
+
+                if is_running:
+                    if previous != GameProcessState.RUNNING:
+                        self._states[game_id] = GameProcessState.RUNNING
+                        self._lock_games.add(game_id)
+                        self.status_changed.emit(game_id, GameProcessState.RUNNING.value)
+                        self.game_started.emit(game_id)
+                else:
+                    if previous == GameProcessState.RUNNING:
+                        self._states[game_id] = GameProcessState.CLOSED
+                        self.status_changed.emit(game_id, GameProcessState.CLOSED.value)
+                        # Grâce interruptible pour libérer les verrous fichiers
+                        if self._stop_event.wait(self.close_grace_seconds):
+                            return
+                        self._lock_games.discard(game_id)
+                        self.game_closed.emit(game_id)
+                        self._states[game_id] = GameProcessState.IDLE
+                        self.status_changed.emit(game_id, GameProcessState.IDLE.value)
+                    elif previous != GameProcessState.IDLE:
+                        self._states[game_id] = GameProcessState.IDLE
+                        self.status_changed.emit(game_id, GameProcessState.IDLE.value)

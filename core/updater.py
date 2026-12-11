@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import http.client
 
 from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtWidgets import (
@@ -73,6 +75,8 @@ class UpdateInfo:
     portable_url: str = ""
     description: str = ""
     release_url: str = ""
+    installer_sha256: str = ""
+    portable_sha256: str = ""
     raw: dict[str, Any] | None = None
 
 
@@ -97,11 +101,24 @@ def _http_get_json(url: str, timeout: int = 20) -> dict[str, Any]:
     return data
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 256)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _http_download(
     url: str,
     dest: Path,
     timeout: int = 300,
     progress: Callable[[int, int], None] | None = None,
+    expected_sha256: str = "",
+    should_abort: Callable[[], bool] | None = None,
 ) -> None:
     request = Request(url, headers={"User-Agent": USER_AGENT})
     with urlopen(request, timeout=timeout) as response:
@@ -109,16 +126,36 @@ def _http_download(
         done = 0
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".partial")
-        with tmp.open("wb") as handle:
-            while True:
-                chunk = response.read(1024 * 64)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-        tmp.replace(dest)
+        try:
+            with tmp.open("wb") as handle:
+                while True:
+                    if should_abort and should_abort():
+                        raise RuntimeError("Téléchargement annulé.")
+                    chunk = response.read(1024 * 64)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+            if total > 0 and done != total:
+                raise RuntimeError(
+                    f"Téléchargement tronqué ({done} / {total} octets)."
+                )
+            if expected_sha256:
+                actual = _sha256_file(tmp)
+                if actual.lower() != expected_sha256.lower():
+                    raise RuntimeError(
+                        "Checksum SHA-256 invalide — fichier corrompu ou altéré."
+                    )
+            tmp.replace(dest)
+        except Exception:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
 
 
 def _description_from_update_json(data: dict[str, Any]) -> str:
@@ -165,14 +202,32 @@ def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
                 portable_url=portable,
                 description=_description_from_update_json(data),
                 release_url=str(data.get("release_url") or ""),
+                installer_sha256=str(data.get("installer_sha256") or "").strip(),
+                portable_sha256=str(data.get("portable_sha256") or "").strip(),
                 raw=data,
             )
-    except (HTTPError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        HTTPError,
+        URLError,
+        TimeoutError,
+        ValueError,
+        json.JSONDecodeError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
         logger.info("update.json indisponible (%s) — fallback API releases", exc)
 
     try:
         release = _http_get_json(github_api_latest_release_url(repo))
-    except (HTTPError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        HTTPError,
+        URLError,
+        TimeoutError,
+        ValueError,
+        json.JSONDecodeError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
         logger.warning("Impossible de joindre GitHub Releases : %s", exc)
         return None
 
@@ -211,6 +266,57 @@ def installed_exe_path() -> Path:
     return Path(local) / "Programs" / "SlotKeeper" / "SlotKeeper.exe"
 
 
+def _inno_install_dir() -> Path | None:
+    """Lit InstallLocation depuis la clé de désinstallation Inno (si présente)."""
+    try:
+        import winreg
+
+        key_path = (
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+            r"\{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}_is1"
+        )
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            value, _ = winreg.QueryValueEx(key, "InstallLocation")
+        path = Path(str(value).strip().strip('"'))
+        if path.is_dir():
+            return path
+    except OSError:
+        return None
+    return None
+
+
+def resolve_update_target() -> Path:
+    """Cible d'installation : dossier Inno si connu, sinon exe courant."""
+    install_dir = _inno_install_dir()
+    if install_dir is not None:
+        return install_dir / PORTABLE_ASSET_NAME
+    return installed_exe_path()
+
+
+def cleanup_old_staging(keep_version: str = "") -> None:
+    """Purge les vieux dossiers de staging (garde la version courante si fournie)."""
+    root = updates_dir()
+    for child in root.iterdir():
+        try:
+            if not child.is_dir():
+                continue
+            if keep_version and child.name == f"SlotKeeper-{keep_version}":
+                continue
+            if child.name.startswith("SlotKeeper-"):
+                import shutil
+
+                shutil.rmtree(child, ignore_errors=True)
+            for partial in child.glob("*.partial") if child.is_dir() else []:
+                partial.unlink(missing_ok=True)
+        except OSError:
+            continue
+    for partial in root.glob("*.partial"):
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _write_apply_script(
     *,
     staged_exe: Path | None,
@@ -231,31 +337,45 @@ def _write_apply_script(
         f'echo staged_exe={staged_exe or ""}>>"{log}"',
         f'echo staged_setup={staged_setup or ""}>>"{log}"',
         f'echo target={target}>>"{log}"',
+        "set WAIT_COUNT=0",
         ":wait_pid",
         f'tasklist /FI "PID eq {app_pid}" 2>nul | find "{app_pid}" >nul',
         "if not errorlevel 1 (",
+        "  set /a WAIT_COUNT+=1",
+        "  if %WAIT_COUNT% GEQ 60 (",
+        f'    echo [%date% %time%] wait_pid timeout — taskkill>>"{log}"',
+        f"    taskkill /PID {app_pid} /F >nul 2>&1",
+        "    goto wait_all_init",
+        "  )",
         "  timeout /t 1 /nobreak >nul",
         "  goto wait_pid",
         ")",
         f'echo [%date% %time%] pid gone>>"{log}"',
+        ":wait_all_init",
+        "set WAIT_COUNT=0",
         ":wait_all",
-        'tasklist /FI "IMAGENAME eq SlotKeeper.exe" 2>nul | find /I "SlotKeeper.exe" >nul',
+        'tasklist /FI "IMAGENAME eq SlotKeeper.exe" /FI "USERNAME eq %USERNAME%" '
+        '2>nul | find /I "SlotKeeper.exe" >nul',
         "if not errorlevel 1 (",
+        "  set /a WAIT_COUNT+=1",
+        "  if %WAIT_COUNT% GEQ 60 (",
+        f'    echo [%date% %time%] wait_all timeout>>"{log}"',
+        "    goto after_wait",
+        "  )",
         "  timeout /t 1 /nobreak >nul",
         "  goto wait_all",
         ")",
+        ":after_wait",
         f'echo [%date% %time%] no SlotKeeper.exe>>"{log}"',
-        # Laisse le bootloader onefile finir de nettoyer _MEI*
         "timeout /t 5 /nobreak >nul",
     ]
 
-    # Priorité : setup Inno (ARP / version Windows à jour). Portable = fallback.
     if staged_setup is not None:
         setup = str(staged_setup)
         lines += [
             f'if not exist "{setup}" (',
             f'  echo setup missing>>"{log}"',
-            "  exit /b 2",
+            "  goto relaunch",
             ")",
             (
                 f'"{setup}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
@@ -263,7 +383,10 @@ def _write_apply_script(
             ),
             "set SETUP_RC=%ERRORLEVEL%",
             f'echo [%date% %time%] setup rc=%SETUP_RC%>>"{log}"',
-            "if not %SETUP_RC%==0 exit /b %SETUP_RC%",
+            "if not %SETUP_RC%==0 (",
+            f'  echo setup failed — relaunch old>>"{log}"',
+            "  goto relaunch",
+            ")",
             "timeout /t 2 /nobreak >nul",
         ]
     elif staged_exe is not None:
@@ -272,35 +395,34 @@ def _write_apply_script(
         lines += [
             f'if not exist "{staged}" (',
             f'  echo staged exe missing>>"{log}"',
-            "  exit /b 2",
+            "  goto relaunch",
             ")",
             f'if exist "{target}" move /Y "{target}" "{backup}" >nul',
             f'copy /Y "{staged}" "{target}" >nul',
             "if errorlevel 1 (",
             f'  echo copy failed — restore bak>>"{log}"',
             f'  if exist "{backup}" move /Y "{backup}" "{target}" >nul',
-            "  exit /b 3",
+            "  goto relaunch",
             ")",
             f'if exist "{backup}" del /F /Q "{backup}" >nul 2>&1',
             f'echo [%date% %time%] exe replaced>>"{log}"',
         ]
         if new_version:
-            # Garde « Applications » cohérent même sans Inno
             lines += [
                 f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{new_version}" /f >nul 2>&1',
                 f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayName /t REG_SZ /d "SlotKeeper" /f >nul 2>&1',
-                f'echo [%date% %time%] arp version synced>>"{log}"',
             ]
     else:
-        lines += [f'echo nothing to apply>>"{log}"', "exit /b 4"]
+        lines += [f'echo nothing to apply>>"{log}"', "goto relaunch"]
 
     lines += [
+        ":relaunch",
         f'if not exist "{target}" (',
         f'  echo target missing>>"{log}"',
+        "  endlocal",
         "  exit /b 5",
         ")",
         "timeout /t 2 /nobreak >nul",
-        # Coupe l'héritage worker PyInstaller (sinon python313.dll introuvable)
         "set PYINSTALLER_RESET_ENVIRONMENT=1",
         'set "_PYI_APPLICATION_HOME_DIR="',
         'set "_PYI_ARCHIVE_FILE="',
@@ -312,7 +434,12 @@ def _write_apply_script(
         f'echo [%date% %time%] relaunched>>"{log}"',
         "endlocal",
     ]
-    script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    # OEM/ANSI pour cmd.exe (chemins accentués) — fallback utf-8
+    text = "\r\n".join(lines) + "\r\n"
+    try:
+        script.write_bytes(text.encode("mbcs", errors="replace"))
+    except LookupError:
+        script.write_text(text, encoding="utf-8")
     return script
 
 
@@ -340,23 +467,19 @@ def spawn_apply_helper(script: Path) -> None:
         logger.info("apply_update via Popen (env cleaned)")
         return
     except OSError as exc:
-        logger.warning("Popen breakaway failed: %s — fallback", exc)
+        logger.warning("Popen breakaway failed: %s — explorer fallback", exc)
 
+    # Fallback : explorer lance hors du Job Object parent
     try:
         subprocess.Popen(
-            ["cmd.exe", "/c", script_s],
-            creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+            ["explorer.exe", script_s],
             close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
             env=env,
-            cwd=str(script.parent),
         )
-        logger.info("apply_update via Popen fallback (env cleaned)")
+        logger.info("apply_update via explorer.exe")
         return
     except OSError as exc:
-        logger.warning("Popen fallback failed: %s — ShellExecuteW", exc)
+        logger.warning("explorer fallback failed: %s", exc)
 
     try:
         import ctypes
@@ -365,16 +488,15 @@ def spawn_apply_helper(script: Path) -> None:
         if rc > 32:
             logger.info("apply_update via ShellExecuteW rc=%s", rc)
             return
-        logger.warning("ShellExecuteW rc=%s", rc)
+        raise RuntimeError(f"ShellExecuteW a échoué (code {rc})")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("ShellExecuteW: %s", exc)
-        raise
+        raise RuntimeError(f"Impossible de démarrer le helper de mise à jour : {exc}") from exc
 
 
 def handoff_and_quit(script: Path) -> None:
-    """Lance le helper puis quitte proprement (appelé depuis le thread UI)."""
+    """Lance le helper (le quit UI est géré par l'appelant)."""
     spawn_apply_helper(script)
-    logger.info("Handoff OK — quit application")
+    logger.info("Handoff OK — helper démarré")
 
 
 class UpdateCheckWorker(QThread):
@@ -388,6 +510,10 @@ class UpdateCheckWorker(QThread):
 
     def run(self) -> None:
         try:
+            if not is_frozen():
+                self.up_to_date.emit(APP_VERSION)
+                return
+            cleanup_old_staging(keep_version=APP_VERSION)
             info = fetch_update_info(self.repo)
             if info is None:
                 self.check_failed.emit("Impossible de vérifier les mises à jour.")
@@ -419,31 +545,62 @@ class UpdatePrepareWorker(QThread):
 
             staged_exe: Path | None = None
             staged_setup: Path | None = None
+            use_setup = bool(self.info.installer_url) and (
+                _inno_install_dir() is not None or getattr(sys, "frozen", False)
+            )
 
             def _prog(done: int, total: int) -> None:
                 self.progress.emit(done, total)
 
-            # Setup Inno en priorité : version Windows / désinstall à jour
-            if self.info.installer_url:
+            def _abort() -> bool:
+                return self.isInterruptionRequested()
+
+            # Setup Inno si install Inno détectée ; sinon portable
+            if use_setup and self.info.installer_url:
                 self.status.emit("Téléchargement de l'installateur…")
                 staged_setup = staging / INSTALLER_ASSET_NAME
-                _http_download(self.info.installer_url, staged_setup, progress=_prog)
+                _http_download(
+                    self.info.installer_url,
+                    staged_setup,
+                    progress=_prog,
+                    expected_sha256=self.info.installer_sha256,
+                    should_abort=_abort,
+                )
                 if staged_setup.stat().st_size < 1_000_000:
                     raise RuntimeError("Installateur téléchargé invalide (trop petit).")
             elif self.info.portable_url:
                 self.status.emit("Téléchargement de SlotKeeper.exe…")
                 staged_exe = staging / PORTABLE_ASSET_NAME
-                _http_download(self.info.portable_url, staged_exe, progress=_prog)
+                _http_download(
+                    self.info.portable_url,
+                    staged_exe,
+                    progress=_prog,
+                    expected_sha256=self.info.portable_sha256,
+                    should_abort=_abort,
+                )
                 if staged_exe.stat().st_size < 1_000_000:
                     raise RuntimeError("Fichier portable téléchargé invalide (trop petit).")
+            elif self.info.installer_url:
+                self.status.emit("Téléchargement de l'installateur…")
+                staged_setup = staging / INSTALLER_ASSET_NAME
+                _http_download(
+                    self.info.installer_url,
+                    staged_setup,
+                    progress=_prog,
+                    expected_sha256=self.info.installer_sha256,
+                    should_abort=_abort,
+                )
             else:
                 raise RuntimeError("Aucun URL de mise à jour disponible.")
+
+            if self.isInterruptionRequested():
+                raise RuntimeError("Téléchargement annulé.")
 
             self.status.emit("Préparation du redémarrage…")
             script = _write_apply_script(
                 staged_exe=staged_exe,
                 staged_setup=staged_setup,
-                target_exe=installed_exe_path(),
+                target_exe=resolve_update_target(),
                 app_pid=os.getpid(),
                 new_version=self.info.latest_version,
             )
@@ -534,6 +691,13 @@ class UpdatePrepareDialog(QDialog):
 
 def prompt_and_prepare_update(parent: QWidget | None, info: UpdateInfo) -> Path | None:
     """Demande confirmation, prépare la MAJ, retourne le script d'apply ou None."""
+    if not is_frozen():
+        QMessageBox.information(
+            parent,
+            "Mise à jour",
+            "Les mises à jour automatiques ne s'appliquent qu'à la version installée (.exe).",
+        )
+        return None
     changelog = info.description.strip() or "Une nouvelle version est disponible."
     if len(changelog) > 900:
         changelog = changelog[:900] + "…"

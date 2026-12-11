@@ -53,10 +53,11 @@ if str(ROOT) not in sys.path:
 
 _configure_qt_plugin_path()
 
+from PySide6.QtCore import QLockFile
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from core.config_manager import ConfigManager
+from core.config_manager import APP_NAME, ConfigManager
 from ui.i18n import set_language, tr
 from ui.main_window import MainWindow, build_app_icon
 from ui.styles import apply_theme
@@ -74,14 +75,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _lock_file_path() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "slotkeeper.lock"
+
+
 def _notify_existing_instance() -> bool:
     """Si une instance tourne déjà, lui demande d'afficher la fenêtre."""
     socket = QLocalSocket()
     socket.connectToServer(SINGLE_INSTANCE_KEY)
-    if socket.waitForConnected(200):
+    if socket.waitForConnected(300):
         socket.write(b"show")
         socket.flush()
-        socket.waitForBytesWritten(200)
+        socket.waitForBytesWritten(300)
         socket.disconnectFromServer()
         return True
     return False
@@ -96,20 +103,36 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(build_app_icon())
 
+    lock = QLockFile(str(_lock_file_path()))
+    lock.setStaleLockTime(30_000)
+    if not lock.tryLock(100):
+        if _notify_existing_instance():
+            return 0
+        # Lock fantôme éventuel
+        lock.removeStaleLockFile()
+        if not lock.tryLock(100):
+            if _notify_existing_instance():
+                return 0
+            QMessageBox.warning(
+                None,
+                "SlotKeeper",
+                "SlotKeeper est déjà en cours d'exécution.",
+            )
+            return 0
+
     if _notify_existing_instance():
         return 0
 
     server = QLocalServer()
-    # Nettoie un socket fantôme après un crash
     QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
-    server.listen(SINGLE_INSTANCE_KEY)
+    if not server.listen(SINGLE_INSTANCE_KEY):
+        # Continuer quand même : le QLockFile reste la garde principale
+        pass
 
     config = ConfigManager()
     set_language(str(config.app_settings.get("language", "system")))
     apply_theme(app, str(config.app_settings.get("theme", "system")))
 
-    # Double-clic / menu Démarrer = fenêtre visible.
-    # Tray uniquement avec --minimized (entrée HKCU Run au boot Windows).
     start_minimized = bool(args.minimized)
     if start_minimized and not QSystemTrayIcon.isSystemTrayAvailable():
         start_minimized = False
@@ -151,7 +174,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         window._open_settings()  # noqa: SLF001
 
-    return app.exec()
+    code = app.exec()
+    lock.unlock()
+    return code
 
 
 if __name__ == "__main__":

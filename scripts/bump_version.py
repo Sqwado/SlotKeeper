@@ -74,6 +74,9 @@ def bump_update_example(version: str) -> None:
     data["installer_url"] = (
         f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper_setup.exe"
     )
+    data["portable_url"] = (
+        f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper.exe"
+    )
     data["release_url"] = f"https://github.com/{repo}/releases/tag/{tag}"
     _write(UPDATE_EXAMPLE, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 

@@ -173,10 +173,15 @@ class MainWindow(QMainWindow):
         self.comparisons: dict[str, dict[str, Any]] = {}
         self.unlinked: dict[str, Any] = {}
         self.running_games: set[str] = set()
+        self._syncing_games: set[str] = set()
         self._workers: list[Any] = []
         self._refresh_worker: ConnectAndRefreshWorker | None = None
         self._update_worker: UpdateCheckWorker | None = None
         self._quit_requested = False
+        self._refresh_pending = False
+        self._refresh_pending_conflicts = False
+        self._pending_update_info: UpdateInfo | None = None
+        self._startup_update_check = True
 
         self._build_ui()
         self._setup_tray()
@@ -196,13 +201,16 @@ class MainWindow(QMainWindow):
             self.show()
 
         if self._can_connect():
-            self.refresh_from_cloud(auto_conflicts=bool(self.config.app_settings.get("sync_on_app_startup", True)))
+            self.refresh_from_cloud(
+                auto_conflicts=bool(self.config.app_settings.get("sync_on_app_startup", True)),
+                quiet=True,
+            )
         else:
             self.statusBar().showMessage(tr("main.configure_sftp"))
             self._render_lists()
 
         if bool(self.config.app_settings.get("check_updates_on_startup", True)):
-            QTimer.singleShot(2500, self.check_for_updates)
+            QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
 
     # ------------------------------------------------------------------ UI
 
@@ -359,11 +367,14 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        self._startup_update_check = not manual
         self.statusBar().showMessage("Vérification des mises à jour…")
         worker = UpdateCheckWorker(GITHUB_REPO)
         self._update_worker = worker
         self._keep_worker(worker)
-        worker.update_available.connect(self._on_update_available)
+        worker.update_available.connect(
+            lambda info, m=manual: self._on_update_available(info, manual=m)
+        )
         worker.up_to_date.connect(
             lambda ver: self._on_up_to_date(ver, manual=manual)
         )
@@ -372,7 +383,7 @@ class MainWindow(QMainWindow):
         )
         worker.start()
 
-    def _on_update_available(self, info: object) -> None:
+    def _on_update_available(self, info: object, manual: bool = False) -> None:
         if not isinstance(info, UpdateInfo):
             return
         self.statusBar().showMessage(f"Mise à jour disponible : {info.latest_version}")
@@ -382,12 +393,52 @@ class MainWindow(QMainWindow):
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
-        # Flux launcher : préparer pendant que l'app reste ouverte, puis handoff
+        # Au démarrage auto : ne pas forcer de modal pendant sync / tray
+        if not manual and (
+            self._syncing_games
+            or (self._refresh_worker and self._refresh_worker.isRunning())
+            or not self.isVisible()
+        ):
+            self._pending_update_info = info
+            self.statusBar().showMessage(
+                f"Mise à jour {info.latest_version} en attente — ouvrez SlotKeeper pour l'installer"
+            )
+            return
+        self._start_update_flow(info)
+
+    def _start_update_flow(self, info: UpdateInfo) -> None:
+        if self._busy_workers():
+            answer = QMessageBox.question(
+                self,
+                "Mise à jour",
+                "Une synchronisation est en cours. Annuler et mettre à jour quand même ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._pending_update_info = info
+                return
         script = prompt_and_prepare_update(self, info)
         if script is None:
             self.statusBar().showMessage("Mise à jour annulée")
             return
         self._apply_prepared_update(script)
+
+    def _busy_workers(self) -> bool:
+        if self._syncing_games:
+            return True
+        for worker in list(self._workers):
+            if getattr(worker, "isRunning", lambda: False)():
+                return True
+        return False
+
+    def _wait_workers(self, timeout_ms: int = 8000) -> None:
+        for worker in list(self._workers):
+            try:
+                if worker.isRunning():
+                    worker.wait(timeout_ms)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _apply_prepared_update(self, script) -> None:
         """Lance le helper externe puis quitte proprement (pas os._exit)."""
@@ -397,13 +448,13 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Mise à jour", f"Impossible de démarrer l'installateur : {exc}")
             return
-        # Quit propre : laisse PyInstaller nettoyer _MEI avant le swap
         self._quit_requested = True
         try:
             self.watcher.stop()
-            self.watcher.wait(2000)
+            self.watcher.wait(6000)
         except Exception:
             pass
+        self._wait_workers(3000)
         self.tray.hide()
         self.hide()
         QTimer.singleShot(200, lambda: QApplication.instance().quit())
@@ -457,17 +508,20 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Refresh
 
-    def refresh_from_cloud(self, auto_conflicts: bool = False) -> None:
+    def refresh_from_cloud(self, auto_conflicts: bool = False, *, quiet: bool = False) -> None:
         if not self._can_connect():
-            QMessageBox.information(
-                self,
-                tr("main.config_required"),
-                tr("main.config_required_body"),
-            )
-            self._open_settings()
+            if not quiet:
+                QMessageBox.information(
+                    self,
+                    tr("main.config_required"),
+                    tr("main.config_required_body"),
+                )
+                self._open_settings()
             return
 
         if self._refresh_worker and self._refresh_worker.isRunning():
+            self._refresh_pending = True
+            self._refresh_pending_conflicts = auto_conflicts or self._refresh_pending_conflicts
             return
 
         self.refresh_btn.setEnabled(False)
@@ -477,7 +531,9 @@ class MainWindow(QMainWindow):
         self._keep_worker(worker)
         worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
         worker.finished_ok.connect(lambda payload: self._on_refresh_ok(payload, auto_conflicts))
-        worker.finished_error.connect(self._on_refresh_error)
+        worker.finished_error.connect(
+            lambda msg, q=quiet: self._on_refresh_error(msg, quiet=q)
+        )
         worker.start()
 
     def _on_refresh_ok(self, payload: dict[str, Any], auto_conflicts: bool) -> None:
@@ -492,11 +548,38 @@ class MainWindow(QMainWindow):
         if auto_conflicts:
             self._prompt_conflicts_for_all()
 
-    def _on_refresh_error(self, message: str) -> None:
+        if self._refresh_pending:
+            pending_conflicts = self._refresh_pending_conflicts
+            self._refresh_pending = False
+            self._refresh_pending_conflicts = False
+            QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
+        elif self._pending_update_info and self.isVisible() and not self._syncing_games:
+            info = self._pending_update_info
+            self._pending_update_info = None
+            QTimer.singleShot(500, lambda: self._start_update_flow(info))
+
+    def _on_refresh_error(self, message: str, quiet: bool = False) -> None:
         self.refresh_btn.setEnabled(True)
         self.statusBar().showMessage("Erreur de connexion")
-        QMessageBox.critical(self, "Erreur SFTP", message)
+        if quiet and QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.showMessage(
+                "SlotKeeper",
+                f"Connexion Cloud impossible : {message}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                4000,
+            )
+            QTimer.singleShot(
+                30_000,
+                lambda: self.refresh_from_cloud(auto_conflicts=False, quiet=True),
+            )
+        elif not quiet:
+            QMessageBox.critical(self, "Erreur SFTP", message)
         self._render_lists()
+        if self._refresh_pending:
+            pending_conflicts = self._refresh_pending_conflicts
+            self._refresh_pending = False
+            self._refresh_pending_conflicts = False
+            QTimer.singleShot(0, lambda: self.refresh_from_cloud(auto_conflicts=pending_conflicts))
 
     def _prompt_conflicts_for_all(self) -> None:
         for game_id, comparison in list(self.comparisons.items()):
@@ -541,6 +624,8 @@ class MainWindow(QMainWindow):
                 comparison = self.comparisons.get(game_id, {})
                 if game_id in self.running_games:
                     status_key = "running"
+                elif game_id in self._syncing_games:
+                    status_key = "syncing"
                 else:
                     status_key = comparison.get("result", "missing_both")
 
@@ -580,6 +665,11 @@ class MainWindow(QMainWindow):
         if not user or user == self.config.active_user:
             return
         self.config.active_user = user
+        self.comparisons = {}
+        self.unlinked = {}
+        self.catalog = {"games": {}}
+        self._update_watcher_games()
+        self._render_lists()
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _open_settings(self) -> None:
@@ -602,7 +692,10 @@ class MainWindow(QMainWindow):
         dialog = GameDialog(self)
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
-        data = dialog.result_data()
+        existing = set(self.config.get_installed_games().keys()) | set(
+            self.catalog.get("games", {}).keys()
+        )
+        data = dialog.result_data(existing_ids=existing)
         self.statusBar().showMessage("Publication du jeu…")
         worker = PublishGameWorker(
             config=self.config,
@@ -693,7 +786,18 @@ class MainWindow(QMainWindow):
         self._run_sync_action(game_id, dialog.decision)
 
     def _run_sync_action(self, game_id: str, decision: SyncDecision) -> None:
-        worker = SyncActionWorker(self.config, game_id, decision)
+        if game_id in self._syncing_games:
+            self.statusBar().showMessage(f"{game_id} : synchronisation déjà en cours")
+            return
+        self._syncing_games.add(game_id)
+        self._render_lists()
+        is_single = self.catalog.get("games", {}).get(game_id, {}).get("is_single_file")
+        worker = SyncActionWorker(
+            self.config,
+            game_id,
+            decision,
+            is_single_file=is_single if isinstance(is_single, bool) else None,
+        )
         self._keep_worker(worker)
         self.statusBar().showMessage(f"Synchronisation de {game_id}…")
         worker.progress.connect(lambda gid, msg: self.statusBar().showMessage(f"{gid}: {msg}"))
@@ -702,6 +806,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_sync_ok(self, game_id: str, action: str) -> None:
+        self._syncing_games.discard(game_id)
         labels = {"uploaded": "Upload terminé", "downloaded": "Download terminé", "ignored": "Ignoré"}
         msg = f"{self._game_display_name(game_id)} — {labels.get(action, action)}"
         self.statusBar().showMessage(msg)
@@ -709,6 +814,8 @@ class MainWindow(QMainWindow):
         self.refresh_from_cloud(auto_conflicts=False)
 
     def _on_sync_error(self, game_id: str, error: str) -> None:
+        self._syncing_games.discard(game_id)
+        self._render_lists()
         QMessageBox.critical(self, f"Erreur — {game_id}", error)
 
     # ------------------------------------------------------------------ Watcher
@@ -722,6 +829,10 @@ class MainWindow(QMainWindow):
         self.running_games.discard(game_id)
         self._render_lists()
         name = self._game_display_name(game_id)
+        comparison = self.comparisons.get(game_id) or {}
+        if comparison.get("result") == CompareResult.EQUAL.value:
+            self.statusBar().showMessage(f"Jeu fermé : {name} (déjà synchronisé)")
+            return
         self.statusBar().showMessage(f"Jeu fermé — upload Cloud : {name}")
         self.tray.showMessage(
             "SlotKeeper",
@@ -729,7 +840,6 @@ class MainWindow(QMainWindow):
             QSystemTrayIcon.MessageIcon.Information,
             2500,
         )
-        # Upload automatique Local → Cloud (avec archivage)
         self._run_sync_action(game_id, SyncDecision.KEEP_LOCAL)
 
     def _on_watcher_status(self, game_id: str, state: str) -> None:
@@ -744,9 +854,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Tray / Close
 
     def _hide_to_tray(self, notify: bool = True) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.showMinimized()
+            return
         self.hide()
-        if QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray.show()
+        self.tray.show()
         if notify:
             self.tray.showMessage(
                 "SlotKeeper",
@@ -772,16 +884,32 @@ class MainWindow(QMainWindow):
                 self._show_from_tray()
 
     def _quit_app(self) -> None:
+        if self._busy_workers():
+            answer = QMessageBox.question(
+                self,
+                "Quitter",
+                "Une synchronisation est en cours. Quitter quand même ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         self._quit_requested = True
         self.watcher.stop()
-        self.watcher.wait(3000)
+        self.watcher.wait(6000)
+        self._wait_workers(5000)
         self.tray.hide()
         QApplication.instance().quit()
 
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
-            # Bouton minimiser → tray (hors barre des tâches)
-            QTimer.singleShot(0, lambda: self._hide_to_tray(notify=False))
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                QTimer.singleShot(0, lambda: self._hide_to_tray(notify=False))
+        elif event.type() == QEvent.Type.WindowStateChange and self.isVisible():
+            if self._pending_update_info and not self._syncing_games:
+                info = self._pending_update_info
+                self._pending_update_info = None
+                QTimer.singleShot(400, lambda: self._start_update_flow(info))
         super().changeEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802

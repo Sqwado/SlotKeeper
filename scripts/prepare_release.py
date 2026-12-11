@@ -53,12 +53,28 @@ def _safe_path_under_root(path: str | Path, *, allowed_root: Path | None = None)
     return resolved
 
 
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 256)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def write_update_json(
     version: str,
     repo: str,
     tag: str,
     changelog: str,
     output: Path,
+    *,
+    installer_path: Path | None = None,
+    portable_path: Path | None = None,
 ) -> None:
     installer_url = (
         f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper_setup.exe"
@@ -66,7 +82,7 @@ def write_update_json(
     portable_url = (
         f"https://github.com/{repo}/releases/download/{tag}/SlotKeeper.exe"
     )
-    payload = {
+    payload: dict = {
         "latest_version": version,
         "description": changelog.strip() or f"SlotKeeper {version}",
         "installer_url": installer_url,
@@ -74,6 +90,10 @@ def write_update_json(
         "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
         "features": {},
     }
+    if installer_path and installer_path.is_file():
+        payload["installer_sha256"] = _sha256(installer_path)
+    if portable_path and portable_path.is_file():
+        payload["portable_sha256"] = _sha256(portable_path)
     safe_output = _safe_path_under_root(output)
     safe_output.parent.mkdir(parents=True, exist_ok=True)
     safe_output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -89,6 +109,13 @@ def main() -> int:
         "--update-json",
         default=str(ROOT / "dist" / "update.json"),
     )
+    parser.add_argument("--installer", default="", help="Chemin local setup pour sha256")
+    parser.add_argument("--portable", default="", help="Chemin local exe pour sha256")
+    parser.add_argument(
+        "--json-only",
+        action="store_true",
+        help="N'écrit que update.json (pas de bump sources)",
+    )
     args = parser.parse_args()
 
     version = normalize_version(args.version)
@@ -96,21 +123,26 @@ def main() -> int:
     repo = args.repo.strip()
     output = _safe_path_under_root(args.update_json)
 
-    touched = bump_all(version)
-    patch_github_repo(repo)
+    touched: list[str] = []
+    if not args.json_only:
+        touched = bump_all(version)
+        patch_github_repo(repo)
+    installer = Path(args.installer) if args.installer.strip() else None
+    portable = Path(args.portable) if args.portable.strip() else None
     write_update_json(
         version=version,
         repo=repo,
         tag=tag,
         changelog=args.changelog,
         output=output,
+        installer_path=installer,
+        portable_path=portable,
     )
 
     print(f"Prepared version={version} repo={repo} tag={tag}")
     for path in touched:
         print(f"  - {path}")
     print(f"  - {args.update_json}")
-    # silence unused import warning if any tooling complains
     _ = os
     return 0
 

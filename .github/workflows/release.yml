@@ -166,7 +166,7 @@ jobs:
             "installer\SlotKeeper.iss"
           if (-not (Test-Path "dist/SlotKeeper_setup.exe")) { throw "SlotKeeper_setup.exe manquant" }
 
-      - name: Ensure update.json present
+      - name: Ensure update.json present (+ sha256)
         shell: pwsh
         env:
           REL_VERSION: ${{ steps.meta.outputs.version }}
@@ -174,14 +174,15 @@ jobs:
           REL_CHANGELOG: ${{ steps.meta.outputs.changelog }}
           REL_REPO: ${{ github.repository }}
         run: |
-          if (-not (Test-Path "dist/update.json")) {
-            python scripts/prepare_release.py `
-              --version $env:REL_VERSION `
-              --repo $env:REL_REPO `
-              --tag $env:REL_TAG `
-              --changelog $env:REL_CHANGELOG `
-              --update-json "dist/update.json"
-          }
+          python scripts/prepare_release.py `
+            --version $env:REL_VERSION `
+            --repo $env:REL_REPO `
+            --tag $env:REL_TAG `
+            --changelog $env:REL_CHANGELOG `
+            --update-json "dist/update.json" `
+            --installer "dist/SlotKeeper_setup.exe" `
+            --portable "dist/SlotKeeper.exe" `
+            --json-only
           Get-Content dist/update.json
 
       - name: Build release notes

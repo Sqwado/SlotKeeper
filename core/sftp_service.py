@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from dataclasses import dataclass
@@ -14,6 +15,14 @@ from core.config_manager import APP_NAME, expand_env_path
 
 
 ProgressCallback = Callable[[str, int, int], None]
+
+
+def content_signature(entries: list[tuple[str, int]]) -> str:
+    """Empreinte stable : chemins relatifs + tailles (détecte saves taille fixe)."""
+    if not entries:
+        return ""
+    lines = "\n".join(f"{rel}:{size}" for rel, size in sorted(entries))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 
 def _known_hosts_path() -> Path:
@@ -48,6 +57,7 @@ class PathMetadata:
     latest_mtime: float = 0.0
     is_file: bool = False
     path: str = ""
+    content_sig: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +67,7 @@ class PathMetadata:
             "latest_mtime": self.latest_mtime,
             "is_file": self.is_file,
             "path": self.path,
+            "content_sig": self.content_sig,
         }
 
 
@@ -115,6 +126,13 @@ class SftpService:
         )
         self._client = client
         self._sftp = client.open_sftp()
+        # Normalise remote_root (relatif / ~) vers un chemin absolu SFTP
+        try:
+            root = (info.remote_root or "/").strip() or "/"
+            if root not in ("/", ""):
+                info.remote_root = self._sftp.normalize(root)  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
         self._info = info
 
     def disconnect(self) -> None:
@@ -172,15 +190,33 @@ class SftpService:
             return True
         except FileNotFoundError:
             return False
-        except OSError:
-            return False
+        except OSError as exc:
+            # ENOENT / equivalents only — le reste (permission, réseau) remonte
+            errno = getattr(exc, "errno", None)
+            if errno in (2, None) and "No such file" in str(exc):
+                return False
+            if errno == 2:
+                return False
+            raise
 
     def ensure_remote_dir(self, remote_path: str) -> None:
         sftp = self._require()
-        parts = remote_path.strip("/").split("/")
+        # Ne force pas un préfixe « / » : respecte remote_root relatif / normalisé
+        normalized = remote_path.replace("\\", "/")
+        if normalized.startswith("/"):
+            parts = [p for p in normalized.strip("/").split("/") if p]
+            current = ""
+            for part in parts:
+                current = f"{current}/{part}"
+                try:
+                    sftp.stat(current)
+                except FileNotFoundError:
+                    sftp.mkdir(current)
+            return
+        parts = [p for p in normalized.split("/") if p]
         current = ""
         for part in parts:
-            current = f"{current}/{part}"
+            current = f"{current}/{part}" if current else part
             try:
                 sftp.stat(current)
             except FileNotFoundError:
@@ -199,8 +235,19 @@ class SftpService:
         parent = str(Path(remote_path).as_posix().rsplit("/", 1)[0])
         if parent and parent != remote_path:
             self.ensure_remote_dir(parent)
-        with sftp.open(remote_path, "w") as handle:
+        tmp = f"{remote_path}.tmp"
+        with sftp.open(tmp, "w") as handle:
             handle.write(content.encode("utf-8"))
+        try:
+            if self.exists(remote_path):
+                self.remove_path(remote_path)
+            sftp.rename(tmp, remote_path)
+        except Exception:
+            try:
+                self.remove_path(tmp)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     def listdir(self, remote_path: str) -> list[str]:
         sftp = self._require()
@@ -228,6 +275,29 @@ class SftpService:
             self.remove_path(dst)
         sftp.rename(src, dst)
 
+    def list_file_entries(self, remote_path: str) -> list[tuple[str, int]]:
+        """Liste (chemin relatif posix, taille) sous remote_path."""
+        if not self.exists(remote_path):
+            return []
+        sftp = self._require()
+        attrs = sftp.stat(remote_path)
+        if not stat.S_ISDIR(attrs.st_mode):
+            name = remote_path.rsplit("/", 1)[-1]
+            return [(name, int(attrs.st_size or 0))]
+        entries: list[tuple[str, int]] = []
+
+        def walk(path: str, prefix: str) -> None:
+            for entry in sftp.listdir_attr(path):
+                child = f"{path.rstrip('/')}/{entry.filename}"
+                rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
+                if stat.S_ISDIR(entry.st_mode):
+                    walk(child, rel)
+                else:
+                    entries.append((rel, int(entry.st_size or 0)))
+
+        walk(remote_path, "")
+        return entries
+
     def collect_metadata(self, remote_path: str) -> PathMetadata:
         meta = PathMetadata(path=remote_path)
         if not self.exists(remote_path):
@@ -242,29 +312,36 @@ class SftpService:
             meta.file_count = 1
             meta.total_size = int(attrs.st_size or 0)
             meta.latest_mtime = float(attrs.st_mtime or 0)
+            name = remote_path.rsplit("/", 1)[-1]
+            meta.content_sig = content_signature([(name, meta.total_size)])
             return meta
 
         latest = 0.0
         count = 0
         size = 0
+        file_entries: list[tuple[str, int]] = []
 
-        def walk(path: str) -> None:
+        def walk(path: str, prefix: str) -> None:
             nonlocal latest, count, size
             for entry in sftp.listdir_attr(path):
                 child = f"{path.rstrip('/')}/{entry.filename}"
+                rel = f"{prefix}/{entry.filename}" if prefix else entry.filename
                 if stat.S_ISDIR(entry.st_mode):
-                    walk(child)
+                    walk(child, rel)
                 else:
                     count += 1
-                    size += int(entry.st_size or 0)
+                    sz = int(entry.st_size or 0)
+                    size += sz
                     mtime = float(entry.st_mtime or 0)
                     if mtime > latest:
                         latest = mtime
+                    file_entries.append((rel, sz))
 
-        walk(remote_path)
+        walk(remote_path, "")
         meta.file_count = count
         meta.total_size = size
         meta.latest_mtime = latest
+        meta.content_sig = content_signature(file_entries)
         return meta
 
     def upload_path(
@@ -303,7 +380,6 @@ class SftpService:
         progress: ProgressCallback | None,
     ) -> None:
         sftp = self._require()
-        size = os.path.getsize(local_file)
 
         def _cb(transferred: int, total: int) -> None:
             if progress:
@@ -315,7 +391,6 @@ class SftpService:
             sftp.utime(remote_file, (mtime, mtime))
         except Exception:
             pass
-        _ = size
 
     def download_path(
         self,

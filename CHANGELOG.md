@@ -2,6 +2,35 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.11 — 2026-12-11
+
+### Summary
+
+> - Correctifs d’intégrité sync (empreinte contenu, transferts atomiques) + update/config plus robustes.
+
+### Fixed
+
+#### Sync & Cloud
+- Comparaison Local/Cloud sur empreinte `chemin+taille` (plus de faux « À jour » sur saves taille fixe)
+- Download / upload atomiques (staging puis replace) — plus de save perdue ou `data/` tronqué
+- Type fichier/dossier mémorisé avant suppression ; `is_single_file` du catalogue respecté
+- Upload auto à la fermeture du jeu uniquement si Local ≠ Cloud
+- Verrou par jeu pendant sync ; catalogue écrit en `.tmp` + rename
+- Plus de fichier save vide à la liaison Cloud
+
+#### Updates
+- `apply_update.cmd` en page de code OEM ; relance même en cas d’échec apply
+- Vérification Content-Length + SHA-256 (`update.json`) ; cancel interruptible
+- Timeouts d’attente PID ; cible Inno via `InstallLocation` ; purge staging
+
+#### App / Config
+- `local_machine.json` atomique + backup ; instance unique via `QLockFile`
+- game_id unique ; watcher sur chemin exe ; deps Python figées
+
+### Install
+
+1. Installez `SlotKeeper_setup.exe` 1.0.11 (ou MAJ in-app depuis 1.0.10)
+
 ## 1.0.10 — 2026-12-11
 
 ### Summary
