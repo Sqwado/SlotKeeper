@@ -230,6 +230,10 @@ class SftpService:
                 return False
             raise
 
+    def stat(self, remote_path: str) -> Any:
+        """Attrs Paramiko (st_mtime, st_size, st_mode…)."""
+        return self._require().stat(remote_path)
+
     @staticmethod
     def _join_remote(current: str, part: str, *, absolute: bool) -> str:
         if absolute:
@@ -595,3 +599,9 @@ class SftpService:
 
     def game_archive_path(self, username: str, game_id: str) -> str:
         return f"{self.game_dir_path(username, game_id)}/archive"
+
+    def game_icon_path(
+        self, username: str, game_id: str, icon_file: str = "icon.png"
+    ) -> str:
+        name = Path(str(icon_file or "icon.png").strip()).name or "icon.png"
+        return f"{self.game_dir_path(username, game_id).rstrip('/')}/{name}"

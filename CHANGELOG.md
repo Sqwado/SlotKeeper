@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.24 — 2026-12-11
+
+### Summary
+
+> - Icônes Cloud syncées entre PC (y compris jeux non liés) ; dialogue jeu plus compact.
+
+### New
+
+#### Sync
+- Icônes synchronisées via SFTP (`games/{id}/icon.*` + `icon_file` catalogue)
+- Download / auto-update aussi pour les jeux Cloud non configurés sur ce PC
+
+### Fixed
+
+#### UI
+- Dialogue Ajouter / Modifier : listes exe/saves qui ne s’étirent plus, hauteur adaptée à l’écran
+
 ## 1.0.23 — 2026-12-11
 
 ### Summary

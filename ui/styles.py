@@ -176,8 +176,12 @@ QFrame#pathList {
     background-color: #171C24;
     border: 1px solid #2A3340;
     border-radius: 10px;
-    padding: 4px;
+    padding: 2px;
     outline: none;
+}
+
+QWidget#pathListHost {
+    background: transparent;
 }
 
 QListWidget#pathList::item {
@@ -541,8 +545,12 @@ QFrame#pathList {
     background-color: #F7F9FC;
     border: 1px solid #D5DCE5;
     border-radius: 10px;
-    padding: 4px;
+    padding: 2px;
     outline: none;
+}
+
+QWidget#pathListHost {
+    background: transparent;
 }
 
 QListWidget#pathList::item {

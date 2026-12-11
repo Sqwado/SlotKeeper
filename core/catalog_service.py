@@ -86,6 +86,7 @@ class CatalogService:
         is_single_file: bool,
         machine_name: str,
         tags: list[str] | None = None,
+        icon_file: str | None = None,
     ) -> dict[str, Any]:
         catalog = self.read_catalog(username)
         existing = catalog.get("games", {}).get(game_id, {})
@@ -106,6 +107,15 @@ class CatalogService:
         )
         if merged_tags:
             entry["tags"] = merged_tags
+        # icon_file=None → conserver ; "" → retirer ; sinon remplacer
+        if icon_file is None:
+            prev_icon = str(existing.get("icon_file") or "").strip()
+            if prev_icon:
+                entry["icon_file"] = prev_icon
+        else:
+            cleaned = str(icon_file).strip()
+            if cleaned:
+                entry["icon_file"] = Path(cleaned).name
         catalog["games"][game_id] = entry
         self.write_catalog(username, catalog)
         return catalog["games"][game_id]

@@ -1185,6 +1185,8 @@ class MainWindow(QMainWindow):
             return
 
         host = self.list_host
+        from core.icon_sync import find_stored_game_icon
+
         for game_id, name, status, info in self._sorted_entries(entries):
             actions = [
                 (
@@ -1193,6 +1195,11 @@ class MainWindow(QMainWindow):
                     lambda gid=game_id, ginfo=info: self._link_cloud_game(gid, ginfo),
                 )
             ]
+            # Icône déjà sync en AppData au refresh (même si le jeu n'est pas lié)
+            cloud_icon = (
+                str(info.get("icon_path") or "").strip()
+                or find_stored_game_icon(game_id)
+            )
             card = GameCard(
                 game_id,
                 name,
@@ -1200,7 +1207,7 @@ class MainWindow(QMainWindow):
                 status,
                 actions,
                 host,
-                icon=icon_for_game(title=name),
+                icon=icon_for_game(title=name, icon_path=cloud_icon),
             )
             self.list_layout.addWidget(card)
 

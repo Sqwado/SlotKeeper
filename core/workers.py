@@ -153,6 +153,15 @@ class ConnectAndRefreshWorker(QThread):
                 self.progress.emit(
                     f"Doublons catalogue retirés : {', '.join(removed_dupes)}"
                 )
+            self.progress.emit("Synchronisation des icônes…")
+            from core.icon_sync import sync_icons_from_catalog
+
+            # Inclut les jeux Cloud non liés : download + auto-update AppData
+            icon_paths = sync_icons_from_catalog(
+                sftp, self.config, catalog, username
+            )
+            # Relire le local après éventuelle mise à jour icon_path
+            installed = self.config.get_installed_games(username)
             remote_users = catalog_svc.list_remote_users()
 
             sync = SyncEngine(sftp)
@@ -177,6 +186,9 @@ class ConnectAndRefreshWorker(QThread):
             )
             for game_id, info in unlinked.items():
                 info["has_cloud_save"] = sync.cloud_save_exists(username, game_id)
+                local_icon = icon_paths.get(game_id) or ""
+                if local_icon:
+                    info["icon_path"] = local_icon
 
             self.finished_ok.emit(
                 {
@@ -184,6 +196,7 @@ class ConnectAndRefreshWorker(QThread):
                     "remote_users": remote_users,
                     "comparisons": comparisons,
                     "unlinked": unlinked,
+                    "icon_paths": icon_paths,
                 }
             )
         except Exception as exc:  # noqa: BLE001
@@ -415,6 +428,12 @@ class UpdateGameWorker(QThread):
             info = connection_info_from_config(self.config)
             self.progress.emit("Mise à jour du catalogue Cloud…")
             sftp.connect(info)
+            from core.icon_sync import push_icon_for_game
+
+            self.progress.emit("Synchronisation de l'icône…")
+            icon_file = push_icon_for_game(
+                sftp, username, self.game_id, self.icon_path
+            )
             CatalogService(sftp).upsert_game_entry(
                 username=username,
                 game_id=self.game_id,
@@ -424,6 +443,7 @@ class UpdateGameWorker(QThread):
                 is_single_file=is_single,
                 machine_name=self.config.machine_name,
                 tags=self.tags,
+                icon_file=icon_file,
             )
             self.finished_ok.emit(self.game_id)
         except Exception as exc:  # noqa: BLE001
@@ -488,6 +508,12 @@ class PublishGameWorker(QThread):
             sftp.connect(info)
 
             catalog_svc = CatalogService(sftp)
+            from core.icon_sync import push_icon_for_game
+
+            self.progress.emit("Publication de l'icône…")
+            icon_file = push_icon_for_game(
+                sftp, username, self.game_id, self.icon_path
+            )
             self.progress.emit("Publication du catalogue…")
             catalog_svc.upsert_game_entry(
                 username=username,
@@ -498,6 +524,7 @@ class PublishGameWorker(QThread):
                 is_single_file=is_single,
                 machine_name=self.config.machine_name,
                 tags=self.tags,
+                icon_file=icon_file,
             )
 
             if self.upload_now:

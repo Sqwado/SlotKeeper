@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -58,6 +59,10 @@ def _dispose_widget(widget: QWidget | None) -> None:
     widget.deleteLater()
 
 
+_PATH_ROW_HEIGHT = 44
+_PATH_LIST_MAX_ROWS = 3
+
+
 class _PathRow(QFrame):
     """Ligne : nom visible + parent en muted (chemin complet en tooltip)."""
 
@@ -70,28 +75,35 @@ class _PathRow(QFrame):
         self.setObjectName("pathRow")
         self.setProperty("selected", False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(_PATH_ROW_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         title, folder = _path_display(path)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(8)
 
         text = QVBoxLayout()
-        text.setSpacing(2)
+        text.setSpacing(0)
+        text.setContentsMargins(0, 0, 0, 0)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
+        title_row.setContentsMargins(0, 0, 0, 0)
         name = QLabel(title, self)
         name.setObjectName("pathRowTitle")
-        title_row.addWidget(name)
+        name.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(name, 0, Qt.AlignmentFlag.AlignVCenter)
         if is_primary:
             badge = QLabel("Principal", self)
             badge.setObjectName("pathRowBadge")
-            title_row.addWidget(badge)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
         text.addLayout(title_row)
         if folder:
             sub = QLabel(folder, self)
             sub.setObjectName("pathRowSub")
             sub.setWordWrap(False)
+            sub.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
             text.addWidget(sub)
         layout.addLayout(text, 1)
         self.setToolTip(path)
@@ -107,26 +119,41 @@ class _PathRow(QFrame):
         super().mousePressEvent(event)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(200, 52)
+        return QSize(200, _PATH_ROW_HEIGHT)
 
 
 class _PathList(QFrame):
-    """Liste de chemins sans QListWidget/setItemWidget (évite les fenêtres fantômes)."""
+    """Liste de chemins : hauteur liée au contenu (pas d'étirement vertical)."""
 
     changed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("pathList")
-        self.setMinimumHeight(96)
-        self.setMaximumHeight(160)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._layout = QVBoxLayout(self)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._host = QWidget(self._scroll)
+        self._host.setObjectName("pathListHost")
+        self._layout = QVBoxLayout(self._host)
         self._layout.setContentsMargins(4, 4, 4, 4)
-        self._layout.setSpacing(4)
-        self._layout.addStretch(1)
+        self._layout.setSpacing(2)
+        self._layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._scroll.setWidget(self._host)
+        outer.addWidget(self._scroll)
+
         self._rows: list[_PathRow] = []
         self._selected = -1
+        self._sync_height()
 
     def count(self) -> int:
         return len(self._rows)
@@ -143,6 +170,7 @@ class _PathList(QFrame):
             self._layout.removeWidget(row)
             _dispose_widget(row)
         self._selected = -1
+        self._sync_height()
         if emit:
             self.changed.emit()
 
@@ -150,14 +178,29 @@ class _PathList(QFrame):
         self.clear(emit=False)
         for index, path in enumerate(paths):
             self._append(path, kind=kind, is_primary=(index == 0))
+        self._sync_height()
         self.changed.emit()
 
     def _append(self, path: str, *, kind: str, is_primary: bool) -> None:
-        row = _PathRow(path, kind=kind, is_primary=is_primary, parent=self)
+        row = _PathRow(path, kind=kind, is_primary=is_primary, parent=self._host)
         row.clicked.connect(lambda r=row: self._select_row(r))
-        # Avant le stretch final
-        self._layout.insertWidget(self._layout.count() - 1, row)
+        self._layout.addWidget(row)
         self._rows.append(row)
+
+    def _sync_height(self) -> None:
+        """Hauteur = min(contenu, N lignes) — n'absorbe jamais l'espace du dialogue."""
+        margins = self._layout.contentsMargins()
+        spacing = self._layout.spacing()
+        n = max(len(self._rows), 1)
+        visible = min(n, _PATH_LIST_MAX_ROWS)
+        content_h = (
+            margins.top()
+            + margins.bottom()
+            + visible * _PATH_ROW_HEIGHT
+            + max(0, visible - 1) * spacing
+        )
+        # Cadre pathList (padding CSS ~4px haut/bas)
+        self.setFixedHeight(content_h + 8)
 
     def _select_row(self, row: _PathRow) -> None:
         try:
@@ -184,48 +227,53 @@ class GameDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Modifier le jeu" if edit_mode else "Ajouter un jeu")
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(560)
         self.setAcceptDrops(True)
         self.edit_mode = edit_mode
         self._icon_path = str(icon_path or "").strip()
 
-        root = QVBoxLayout(self)
-        root.setSpacing(14)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(14, 12, 14, 12)
+        shell.setSpacing(10)
 
-        drop_hint = QLabel(tr("game.drop_hint"))
+        body_scroll = QScrollArea(self)
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget(body_scroll)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 4, 0)
+        root.setSpacing(10)
+
+        drop_hint = QLabel(tr("game.drop_hint"), body)
         drop_hint.setObjectName("mutedLabel")
         drop_hint.setWordWrap(True)
         root.addWidget(drop_hint)
 
         form = QFormLayout()
-        form.setSpacing(10)
-        self.name_edit = QLineEdit(name)
+        form.setSpacing(8)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.name_edit = QLineEdit(name, body)
         self.name_edit.setPlaceholderText("Ex. Mon Jeu")
         form.addRow("Nom du jeu", self.name_edit)
-        self.tags_edit = QLineEdit(", ".join(tags or []))
+        self.tags_edit = QLineEdit(", ".join(tags or []), body)
         self.tags_edit.setPlaceholderText(tr("game.tags_ph"))
         form.addRow(tr("game.tags"), self.tags_edit)
         root.addLayout(form)
 
         # --- Icône ---
         root.addWidget(self._section_title("Icône"))
-        icon_hint = QLabel(
-            "Optionnel : image PNG/JPG/ICO. Sinon icône du .exe (ou icon.png à côté)."
-        )
-        icon_hint.setObjectName("mutedLabel")
-        icon_hint.setWordWrap(True)
-        root.addWidget(icon_hint)
-
         icon_row = QHBoxLayout()
-        self.icon_preview = QLabel()
-        side = display_size()
+        icon_row.setSpacing(8)
+        self.icon_preview = QLabel(body)
+        side = min(48, display_size())
         self.icon_preview.setFixedSize(side, side)
         self.icon_preview.setObjectName("gameIcon")
         self.icon_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_row.addWidget(self.icon_preview)
-        pick_icon = QPushButton("Choisir image…")
+        pick_icon = QPushButton("Choisir image…", body)
         pick_icon.clicked.connect(self._pick_icon)
-        clear_icon = QPushButton("Retirer")
+        clear_icon = QPushButton("Retirer", body)
         clear_icon.clicked.connect(self._clear_icon)
         icon_row.addWidget(pick_icon)
         icon_row.addWidget(clear_icon)
@@ -233,7 +281,7 @@ class GameDialog(QDialog):
         root.addLayout(icon_row)
 
         # --- Exécutables ---
-        self.exe_list = _PathList(self)
+        self.exe_list = _PathList(body)
         self.exe_list.set_paths(self._initial_paths(exe_path, extra_exes), kind="exe")
         root.addLayout(
             self._section_header(
@@ -244,17 +292,13 @@ class GameDialog(QDialog):
                 ),
             )
         )
-        exe_hint = QLabel("Plusieurs launchers du même jeu — n'importe lequel déclenche la sync.")
-        exe_hint.setObjectName("mutedLabel")
-        exe_hint.setWordWrap(True)
-        root.addWidget(exe_hint)
         root.addWidget(self.exe_list)
 
         self.name_edit.textChanged.connect(lambda *_: self._refresh_icon_preview())
         self._refresh_icon_preview()
 
         # --- Sauvegardes ---
-        self.save_list = _PathList(self)
+        self.save_list = _PathList(body)
         self.save_list.set_paths(self._initial_paths(save_path, save_mirrors), kind="save")
         root.addLayout(
             self._section_header(
@@ -266,33 +310,45 @@ class GameDialog(QDialog):
                 ),
             )
         )
-        save_hint = QLabel(
-            "Une entrée par launcher. La première est la save principale (Cloud)."
-        )
-        save_hint.setObjectName("mutedLabel")
-        save_hint.setWordWrap(True)
-        root.addWidget(save_hint)
         root.addWidget(self.save_list)
         root.addLayout(self._shortcut_row())
 
-        self.template_preview = QLabel("")
+        self.template_preview = QLabel("", body)
         self.template_preview.setObjectName("mutedLabel")
         self.template_preview.setWordWrap(True)
         root.addWidget(self.template_preview)
         self.save_list.changed.connect(self._refresh_template_preview)
         self._refresh_template_preview()
 
-        self.upload_check = SwitchRow(tr("game.upload_now"))
+        self.upload_check = SwitchRow(tr("game.upload_now"), body)
         self.upload_check.setChecked(True)
         self.upload_check.setVisible(not edit_mode)
         root.addWidget(self.upload_check)
+        root.addStretch(0)
+
+        body_scroll.setWidget(body)
+        shell.addWidget(body_scroll, 1)
 
         buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
         )
         buttons.accepted.connect(self._validate)
         buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        shell.addWidget(buttons)
+
+        self._fit_to_screen()
+
+    def _fit_to_screen(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(580, 640)
+            return
+        avail = screen.availableGeometry()
+        target_w = min(620, max(560, int(avail.width() * 0.42)))
+        target_h = min(720, int(avail.height() * 0.88))
+        self.setMaximumHeight(target_h)
+        self.resize(target_w, min(target_h, 680))
 
     @staticmethod
     def _section_title(text: str) -> QLabel:
@@ -471,7 +527,8 @@ class GameDialog(QDialog):
             icon_path=self._icon_path,
             extra_exe_paths=exes[1:] if len(exes) > 1 else None,
         )
-        self.icon_preview.setPixmap(pixmap_for_label(icon, display_size()))
+        side = self.icon_preview.width() or min(48, display_size())
+        self.icon_preview.setPixmap(pixmap_for_label(icon, side))
 
     def _pick_icon(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
