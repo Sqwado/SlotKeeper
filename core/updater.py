@@ -142,8 +142,16 @@ def fetch_update_info(repo: str | None = None) -> UpdateInfo | None:
     )
 
 
+def _installed_exe_path() -> Path:
+    """Chemin de SlotKeeper.exe après installation (frozen) ou emplacement standard."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable)
+    local = os.environ.get("LOCALAPPDATA", "")
+    return Path(local) / "Programs" / "SlotKeeper" / "SlotKeeper.exe"
+
+
 def download_and_apply_update(installer_url: str) -> None:
-    """Télécharge l'installeur Inno et le lance en silencieux après sortie."""
+    """Télécharge l'installeur Inno, l'applique en silencieux, puis relance l'app."""
     downloads = Path.home() / "Downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     setup_path = downloads / INSTALLER_ASSET_NAME
@@ -155,18 +163,18 @@ def download_and_apply_update(installer_url: str) -> None:
         setup_path = Path(tempfile.gettempdir()) / INSTALLER_ASSET_NAME
         _http_download(installer_url, setup_path)
 
-    run_flags = [
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        "/CLOSEAPPLICATIONS",
-        "/FORCECLOSEAPPLICATIONS",
-    ]
-    # Délai pour que SlotKeeper.exe soit bien déverrouillé (même logique FGEX)
-    cmdline = " ".join([f'timeout /t 2 /nobreak >nul && "{setup_path}"'] + run_flags)
+    exe_path = _installed_exe_path()
+    # Délai pour déverrouiller l'exe → setup silencieux → relance explicite
+    # (Inno [Run] postinstall peut aussi relancer ; start couvre les anciens setups.)
+    cmdline = (
+        f'timeout /t 3 /nobreak >nul '
+        f'& "{setup_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
+        f'/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS '
+        f'& if exist "{exe_path}" start "" "{exe_path}"'
+    )
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(["cmd", "/c", cmdline], creationflags=creationflags)
-    logger.info("Installateur planifié — fermeture de SlotKeeper")
+    logger.info("Installateur planifié + relance — fermeture de SlotKeeper")
     os._exit(0)
 
 

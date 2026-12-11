@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.2 — 2026-12-11
+
+### Summary
+
+> - Correctif auto-update : l’application se relance après une mise à jour silencieuse.
+
+### Fixed
+
+#### Updates
+- Après `/VERYSILENT`, Inno ne relançait pas SlotKeeper (`skipifsilent` sur l’entrée `[Run]`)
+- L’updater planifie maintenant un `start` de `SlotKeeper.exe` une fois le setup terminé
+
+### Install
+
+1. Lancez SlotKeeper (manuel si la 1.0.1 ne s’est pas rouverte) et acceptez la MAJ 1.0.2
+2. Ou installez `SlotKeeper_setup.exe` depuis cette Release
+
 ## 1.0.1 — 2026-12-11
 
 ### Summary

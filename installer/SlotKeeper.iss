@@ -6,7 +6,7 @@
 ; Le .ico doit contenir au moins 16, 32, 48, 64, 256 (recommandation officielle).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 
 #define MyAppName "SlotKeeper"
@@ -67,4 +67,5 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotKeeper"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Lancer SlotKeeper"; Flags: nowait postinstall skipifsilent
+; Pas de skipifsilent : l'auto-update passe par /VERYSILENT et doit relancer l'app
+Filename: "{app}\{#MyAppExeName}"; Description: "Lancer SlotKeeper"; Flags: nowait postinstall
