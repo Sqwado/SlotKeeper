@@ -6,7 +6,7 @@
 ; Le .ico doit contenir au moins 16, 32, 48, 64, 256 (recommandation officielle).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.8"
+  #define MyAppVersion "1.0.9"
 #endif
 
 #define MyAppName "SlotKeeper"
@@ -20,6 +20,9 @@
 AppId={{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+; Nom propre dans « Applications » (évite « SlotKeeper version X.Y.Z »)
+AppVerName={#MyAppName}
+UninstallDisplayName={#MyAppName}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}

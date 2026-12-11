@@ -2,6 +2,24 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.9 — 2026-12-11
+
+### Summary
+
+> - MAJ in-app plus propre : installateur silencieux Inno (version Windows à jour) + libellé « SlotKeeper » sans « version X.Y.Z » dans Applications.
+
+### Changed
+
+#### Updates / Installer
+- Priorité au `SlotKeeper_setup.exe` silencieux (ARP / désinstall cohérents) ; swap `.exe` seulement en fallback
+- Sync `DisplayVersion` / `DisplayName` registre si fallback portable
+- `UninstallDisplayName` / `AppVerName` = SlotKeeper (plus de doublon « version … » dans le nom)
+
+### Install
+
+1. Depuis 1.0.7/1.0.8 : installez **une fois** `SlotKeeper_setup.exe` 1.0.9 (ancien updater)
+2. Les MAJ suivantes mettent aussi à jour la fiche dans « Applications »
+
 ## 1.0.8 — 2026-12-11
 
 ### Summary

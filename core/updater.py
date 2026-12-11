@@ -37,6 +37,11 @@ logger = logging.getLogger("slotkeeper.updater")
 
 USER_AGENT = f"SlotKeeper/{APP_VERSION}"
 PORTABLE_ASSET_NAME = "SlotKeeper.exe"
+# Clé désinstall Inno (AppId + _is1) — HKCU car PrivilegesRequired=lowest
+INNO_UNINSTALL_KEY = (
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    r"\{8F3C2A91-6B47-4E1D-9C55-2A1D8E4F7B30}_is1"
+)
 
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -194,11 +199,13 @@ def _write_apply_script(
     staged_setup: Path | None,
     target_exe: Path,
     app_pid: int,
+    new_version: str = "",
 ) -> Path:
-    """Helper externe : attend la fermeture → remplace/installe → relance une fois."""
+    """Helper externe : attend la fermeture → installe (Inno) ou swap → relance une fois."""
     script = updates_dir() / "apply_update.cmd"
     log = update_log_path()
     target = str(target_exe)
+    install_dir = str(target_exe.parent)
     lines = [
         "@echo off",
         "setlocal EnableExtensions",
@@ -224,8 +231,24 @@ def _write_apply_script(
         "timeout /t 5 /nobreak >nul",
     ]
 
-    if staged_exe is not None:
-        # Remplacement direct de l'exe (méthode launcher) — pas d'Inno
+    # Priorité : setup Inno (ARP / version Windows à jour). Portable = fallback.
+    if staged_setup is not None:
+        setup = str(staged_setup)
+        lines += [
+            f'if not exist "{setup}" (',
+            f'  echo setup missing>>"{log}"',
+            "  exit /b 2",
+            ")",
+            (
+                f'"{setup}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
+                f'/DIR="{install_dir}" /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS'
+            ),
+            "set SETUP_RC=%ERRORLEVEL%",
+            f'echo [%date% %time%] setup rc=%SETUP_RC%>>"{log}"',
+            "if not %SETUP_RC%==0 exit /b %SETUP_RC%",
+            "timeout /t 2 /nobreak >nul",
+        ]
+    elif staged_exe is not None:
         staged = str(staged_exe)
         backup = str(target_exe.with_suffix(".exe.bak"))
         lines += [
@@ -243,22 +266,13 @@ def _write_apply_script(
             f'if exist "{backup}" del /F /Q "{backup}" >nul 2>&1',
             f'echo [%date% %time%] exe replaced>>"{log}"',
         ]
-    elif staged_setup is not None:
-        setup = str(staged_setup)
-        lines += [
-            f'if not exist "{setup}" (',
-            f'  echo setup missing>>"{log}"',
-            "  exit /b 2",
-            ")",
-            (
-                f'"{setup}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '
-                f"/CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS"
-            ),
-            "set SETUP_RC=%ERRORLEVEL%",
-            f'echo [%date% %time%] setup rc=%SETUP_RC%>>"{log}"',
-            "if not %SETUP_RC%==0 exit /b %SETUP_RC%",
-            "timeout /t 3 /nobreak >nul",
-        ]
+        if new_version:
+            # Garde « Applications » cohérent même sans Inno
+            lines += [
+                f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{new_version}" /f >nul 2>&1',
+                f'reg add "{INNO_UNINSTALL_KEY}" /v DisplayName /t REG_SZ /d "SlotKeeper" /f >nul 2>&1',
+                f'echo [%date% %time%] arp version synced>>"{log}"',
+            ]
     else:
         lines += [f'echo nothing to apply>>"{log}"', "exit /b 4"]
 
@@ -364,19 +378,19 @@ class UpdatePrepareWorker(QThread):
             def _prog(done: int, total: int) -> None:
                 self.progress.emit(done, total)
 
-            # Préférer le portable .exe (swap fichier = fiable avec onefile)
-            if self.info.portable_url:
-                self.status.emit("Téléchargement de SlotKeeper.exe…")
-                staged_exe = staging / PORTABLE_ASSET_NAME
-                _http_download(self.info.portable_url, staged_exe, progress=_prog)
-                if staged_exe.stat().st_size < 1_000_000:
-                    raise RuntimeError("Fichier portable téléchargé invalide (trop petit).")
-            elif self.info.installer_url:
+            # Setup Inno en priorité : version Windows / désinstall à jour
+            if self.info.installer_url:
                 self.status.emit("Téléchargement de l'installateur…")
                 staged_setup = staging / INSTALLER_ASSET_NAME
                 _http_download(self.info.installer_url, staged_setup, progress=_prog)
                 if staged_setup.stat().st_size < 1_000_000:
                     raise RuntimeError("Installateur téléchargé invalide (trop petit).")
+            elif self.info.portable_url:
+                self.status.emit("Téléchargement de SlotKeeper.exe…")
+                staged_exe = staging / PORTABLE_ASSET_NAME
+                _http_download(self.info.portable_url, staged_exe, progress=_prog)
+                if staged_exe.stat().st_size < 1_000_000:
+                    raise RuntimeError("Fichier portable téléchargé invalide (trop petit).")
             else:
                 raise RuntimeError("Aucun URL de mise à jour disponible.")
 
@@ -386,6 +400,7 @@ class UpdatePrepareWorker(QThread):
                 staged_setup=staged_setup,
                 target_exe=installed_exe_path(),
                 app_pid=os.getpid(),
+                new_version=self.info.latest_version,
             )
             self.finished_ok.emit(script)
         except Exception as exc:  # noqa: BLE001
