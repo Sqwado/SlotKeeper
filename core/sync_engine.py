@@ -139,7 +139,8 @@ class SyncEngine:
             return CompareResult.MISSING_BOTH
         if local_meta.exists and not cloud_meta.exists:
             return CompareResult.LOCAL_ONLY
-        if cloud_meta.exists and not local_meta.exists:
+        # À ce stade cloud existe forcément (les cas sans cloud sont déjà retournés).
+        if not local_meta.exists:
             return CompareResult.CLOUD_ONLY
         if self._metadata_equal(local_meta, cloud_meta):
             return CompareResult.EQUAL

@@ -2,6 +2,27 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.15 — 2026-12-11
+
+### Summary
+
+> - Correctif CI release : `prepare_release` ne plantait plus sur une référence `os` orpheline.
+
+### Fixed
+
+#### Release
+- Retrait de `_ = os` résiduel après nettoyage Sonar (NameError en CI)
+
+#### Quality
+- Condition cloud toujours vraie dans `_compare_result`
+- `_build_panel` : un seul `return` (plus de double return identique)
+- Serveur de test local : suppression S5332 (HTTP loopback intentionnel)
+
+### Install
+
+1. Acceptez la MAJ in-app depuis 1.0.13, ou installez `SlotKeeper_setup.exe` 1.0.15
+
+
 ## 1.0.14 — 2026-12-11
 
 ### Summary
@@ -19,7 +40,7 @@ Format inspiré des releases LarpCity : résumé en tête, puis sections groupé
 
 ### Install
 
-1. Acceptez la MAJ in-app depuis 1.0.13, ou installez `SlotKeeper_setup.exe` 1.0.14
+1. (Release CI annulée — utiliser 1.0.15)
 
 ## 1.0.13 — 2026-12-11
 

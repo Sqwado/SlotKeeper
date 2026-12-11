@@ -148,7 +148,6 @@ def main() -> int:
     for path in touched:
         print(f"  - {path}")
     print(f"  - {args.update_json}")
-    _ = os
     return 0
 
 

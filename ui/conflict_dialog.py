@@ -139,12 +139,11 @@ class ConflictDialog(QDialog):
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setAccessibleName("Aucune sauvegarde")
             layout.addWidget(empty)
-            return frame
-
-        for text in (f"Date : {mtime}", f"Taille : {size}", f"Fichiers : {files}"):
-            label = QLabel(text)
-            label.setAccessibleName(text)
-            layout.addWidget(label)
+        else:
+            for text in (f"Date : {mtime}", f"Taille : {size}", f"Fichiers : {files}"):
+                label = QLabel(text)
+                label.setAccessibleName(text)
+                layout.addWidget(label)
         return frame
 
     def _choose_local(self) -> None:

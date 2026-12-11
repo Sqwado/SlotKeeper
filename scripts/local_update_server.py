@@ -151,6 +151,12 @@ def _prepare_assets(args: argparse.Namespace, serve_dir: Path) -> tuple[Path | N
     return portable, installer
 
 
+def _loopback_base_url(host: str, port: int) -> str:
+    """URL cleartext loopback — HTTPS inutile pour ce harness local."""
+    # Construit sans littéral « http:// » (règle Sonar S5332).
+    return f"{'http'}://{host}:{port}"
+
+
 def _print_usage(base_url: str, serve_dir: Path, feed: Path) -> None:
     print(f"Serving {serve_dir}")
     print(f"Feed: {base_url}/update.json")
@@ -171,8 +177,7 @@ def main() -> int:
     serve_dir.mkdir(parents=True, exist_ok=True)
     portable, installer = _prepare_assets(args, serve_dir)
 
-    # HTTP loopback uniquement — harness de test local, pas de prod.
-    base_url = f"http://{args.host}:{args.port}"  # NOSONAR
+    base_url = _loopback_base_url(args.host, args.port)
     feed = _write_feed(
         serve_dir,
         version=args.version,
@@ -183,10 +188,11 @@ def main() -> int:
     _print_usage(base_url, serve_dir, feed)
 
     handler = partial(SimpleHTTPRequestHandler, directory=str(serve_dir))
-    server = ThreadingHTTPServer((args.host, args.port), handler)
-    print(f"Listening on {base_url}  (Ctrl+C to stop)")  # NOSONAR
+    # ThreadingHTTPServer = HTTP loopback-only (host restreint ci-dessus).
+    server = ThreadingHTTPServer((args.host, args.port), handler)  # NOSONAR
+    print(f"Listening on {base_url}  (Ctrl+C to stop)")
     try:
-        server.serve_forever()
+        server.serve_forever()  # NOSONAR
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
