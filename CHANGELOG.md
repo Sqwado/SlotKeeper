@@ -2,6 +2,23 @@
 
 Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
 
+## 1.0.3 — 2026-12-11
+
+### Summary
+
+> - Correctif sync : la comparaison Cloud n’incluait plus à tort le dossier `archive/`, ce qui empêchait d’être « à jour ».
+
+### Fixed
+
+#### Sync & Cloud
+- Métadonnées Cloud : exclusion de `archive/` pour éviter des conflits faux en boucle
+- Upload : archivage aussi de l’ancien layout (fichiers à la racine `games/<id>/`)
+- Download : ne traite plus un dossier dont le nom contient un point comme un fichier unique
+
+### Install
+
+1. Acceptez la MAJ in-app, ou installez `SlotKeeper_setup.exe` depuis cette Release
+
 ## 1.0.2 — 2026-12-11
 
 ### Summary
