@@ -1,0 +1,50 @@
+# Changelog
+
+Format inspiré des releases LarpCity : résumé en tête, puis sections groupées.
+
+## 1.0.0 — 2026-12-11
+
+### Summary
+
+> - Première version publique de **SlotKeeper** : sync de sauvegardes de jeux via SFTP, résident dans la zone de notification Windows.
+> - Téléchargements : `SlotKeeper_setup.exe` (installation) ou `SlotKeeper.exe` (portable).
+> - Langue et thème suivent Windows par défaut, avec override dans Paramètres.
+> - Auto-update via les GitHub Releases (`update.json`).
+
+### New
+
+#### Sync & Cloud
+- Synchronisation des sauvegardes locales ↔ Cloud (SFTP / Paramiko)
+- Détection des conflits (local / cloud / différent) avec résolution guidée
+- Publication d’un jeu vers le Cloud et liaison d’un jeu Cloud sur un autre PC
+- Archives distantes limitées (configurable) + option copie locale `_backup_local`
+- Sync au démarrage de l’app (option)
+
+#### Application Windows
+- Fenêtre principale + icône dans la zone de notification (flèche ^)
+- Double-clic = fenêtre ; « Démarrer avec Windows » = `--minimized` en tray
+- Instance unique (second lancement ramène la fenêtre)
+- Surveillance des processus de jeux (statut « en cours d’exécution »)
+
+#### Interface
+- Thème **Système / Sombre / Clair**
+- Langue **Système / Français / English** (`ui/locales/*.json`)
+- Interrupteurs (switch) à la place des cases à cocher dans les paramètres
+- Paramètres SFTP, profil, apparence, options de sync
+
+#### Packaging & updates
+- Build one-file PyInstaller + installateur Inno Setup
+- Icônes app / setup / tray
+- Vérification des mises à jour au démarrage + install silencieuse du setup
+- Pipeline CI/CD GitHub Actions (tag `v*` → Release)
+
+### Install
+
+1. Téléchargez `SlotKeeper_setup.exe` depuis cette Release
+2. Installez (per-user, pas besoin d’admin)
+3. Configurez SFTP + profil, puis activez « Démarrer avec Windows » si besoin
+
+### Notes
+
+- Clé SSH privée requise pour le serveur SFTP
+- Fermer la fenêtre réduit dans le tray ; « Quitter » dans le menu de l’icône arrête l’app

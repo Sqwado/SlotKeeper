@@ -50,15 +50,34 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+          cache: pip
+
+      - name: Cache Inno Setup
+        id: cache-inno
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.tools/InnoSetup
+          key: inno-setup-6.4.1-quiet
+
+      - name: Install Inno Setup
+        if: steps.cache-inno.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:GITHUB_WORKSPACE ".tools\InnoSetup"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup.exe"
+          # Installateur officiel (quiet) — plus rapide que chocolatey à froid
+          Invoke-WebRequest -Uri "https://jrsoftware.org/download.php/is.exe" -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dest`"" -Wait
+          if (-not (Test-Path "$dest\ISCC.exe")) { throw "ISCC.exe introuvable après install Inno" }
 
       - name: Install Python deps
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt
 
       - name: Inject version + repo into sources
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           python scripts/prepare_release.py `
             --version "${{ steps.meta.outputs.version }}" `
             --repo "${{ github.repository }}" `
@@ -66,38 +85,61 @@ jobs:
             --changelog "${{ steps.meta.outputs.changelog }}" `
             --update-json "dist/update.json"
 
+      - name: Build icons
+        run: python scripts/build_icons.py
+
       - name: Build SlotKeeper.exe (PyInstaller)
         shell: pwsh
         run: |
-          python -m pip install Pillow
-          python scripts/build_icons.py
-          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+          # Aligné sur build_exe.bat : pas de --collect-all (évite WebEngine/3D/QML)
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
             --name SlotKeeper `
             --icon icon.ico `
             --add-data "icon.ico;." `
             --add-data "installer/icon.ico;installer" `
             --add-data "assets/logo-mark-256.png;assets" `
             --add-data "assets/logo.svg;assets" `
-            --collect-all PySide6 `
+            --add-data "ui/locales;ui/locales" `
             --hidden-import=paramiko `
             --hidden-import=psutil `
             --hidden-import=PySide6.QtCore `
             --hidden-import=PySide6.QtGui `
             --hidden-import=PySide6.QtWidgets `
             --hidden-import=PySide6.QtNetwork `
+            --exclude-module=PySide6.QtWebEngineCore `
+            --exclude-module=PySide6.QtWebEngineWidgets `
+            --exclude-module=PySide6.QtWebEngineQuick `
+            --exclude-module=PySide6.Qt3DCore `
+            --exclude-module=PySide6.Qt3DRender `
+            --exclude-module=PySide6.Qt3DAnimation `
+            --exclude-module=PySide6.QtCharts `
+            --exclude-module=PySide6.QtDataVisualization `
+            --exclude-module=PySide6.QtMultimedia `
+            --exclude-module=PySide6.QtMultimediaWidgets `
+            --exclude-module=PySide6.QtPdf `
+            --exclude-module=PySide6.QtPdfWidgets `
+            --exclude-module=PySide6.QtQuick `
+            --exclude-module=PySide6.QtQml `
+            --exclude-module=PySide6.QtBluetooth `
+            --exclude-module=PySide6.QtNfc `
+            --exclude-module=PySide6.QtPositioning `
+            --exclude-module=PySide6.QtLocation `
+            --exclude-module=PySide6.QtSensors `
+            --exclude-module=PySide6.QtSerialPort `
+            --exclude-module=PySide6.QtSerialBus `
+            --exclude-module=PySide6.QtSql `
+            --exclude-module=PySide6.QtTest `
+            --exclude-module=PySide6.QtUiTools `
+            --exclude-module=PySide6.scripts `
             main.py
           if (-not (Test-Path "dist/SlotKeeper.exe")) { throw "SlotKeeper.exe manquant" }
-
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /? | Select-Object -First 1
 
       - name: Compile installer
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+          $iscc = Join-Path $env:GITHUB_WORKSPACE ".tools\InnoSetup\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe manquant ($iscc)" }
+          & $iscc `
             "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
             "/DMyAppURL=https://github.com/${{ github.repository }}" `
             "installer\SlotKeeper.iss"
@@ -116,15 +158,27 @@ jobs:
           }
           Get-Content dist/update.json
 
+      - name: Build release notes
+        shell: pwsh
+        run: |
+          python scripts/build_release_notes.py `
+            --version "${{ steps.meta.outputs.version }}" `
+            --blurb "${{ steps.meta.outputs.changelog }}" `
+            --output "dist/RELEASE_NOTES.md" `
+            --asset "dist/SlotKeeper_setup.exe" `
+            --asset "dist/SlotKeeper.exe" `
+            --asset "dist/update.json"
+          Get-Content dist/RELEASE_NOTES.md
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: SlotKeeper ${{ steps.meta.outputs.version }}
-          body: ${{ steps.meta.outputs.changelog }}
+          body_path: dist/RELEASE_NOTES.md
           draft: false
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             dist/SlotKeeper_setup.exe
             dist/SlotKeeper.exe

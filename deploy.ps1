@@ -41,6 +41,7 @@ Write-Host "SlotKeeper deploy" -ForegroundColor Green
 Write-Host "  version   : $Version"
 Write-Host "  tag       : $Tag"
 Write-Host "  changelog : $Changelog"
+Write-Host "  notes     : CHANGELOG.md section ## $Version (détails New/Fixed)"
 
 # --- Preconditions ---
 Write-Step "Vérifications Git"
@@ -68,6 +69,18 @@ if ($status -and -not $SkipCommit) {
 } elseif ($status -and $SkipCommit) {
     Write-Host "  attention: working tree dirty + -SkipCommit (le tag pointera sur HEAD actuel)" -ForegroundColor Yellow
 }
+
+# --- Changelog check ---
+Write-Step "Vérification CHANGELOG.md"
+$changelogPath = Join-Path $PSScriptRoot "CHANGELOG.md"
+if (-not (Test-Path $changelogPath)) {
+    throw "CHANGELOG.md manquant — ajoute une section ## $Version avant de déployer."
+}
+$changelogText = Get-Content -LiteralPath $changelogPath -Raw
+if ($changelogText -notmatch "(?m)^##\s+$([regex]::Escape($Version))\b") {
+    throw "CHANGELOG.md sans section '## $Version'. Documente New/Fixed avant le tag (style LarpCity)."
+}
+Write-Host "  section ## $Version trouvée"
 
 # --- Bump version everywhere ---
 Write-Step "Bump version dans tout le repo"

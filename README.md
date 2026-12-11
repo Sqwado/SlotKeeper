@@ -110,15 +110,19 @@ L’icône est utilisée par :
 
 ### Déployer une version
 
+1. Documente la version dans [`CHANGELOG.md`](CHANGELOG.md) (section `## X.Y.Z`, style résumé + New / Fixed / Install)
+2. Lance :
+
 ```powershell
-.\deploy.bat 1.0.1 "Notes de version"
+.\deploy.bat 1.0.1 "Notes courtes (optionnel)"
 ```
 
 Cela :
 
-1. bump la version **partout** (`core/version.py`, `installer/SlotKeeper.iss`, `update.json.example`, `build_exe.bat`, `README.md`)
-2. commit + tag `v1.0.1`
-3. push vers `origin` → déclenche `.github/workflows/release.yml`
+1. vérifie que `CHANGELOG.md` contient `## 1.0.1`
+2. bump la version **partout** (`core/version.py`, `installer/SlotKeeper.iss`, `update.json.example`, `build_exe.bat`, `README.md`)
+3. commit + tag `v1.0.1`
+4. push vers `origin` → déclenche `.github/workflows/release.yml` (notes détaillées + checksums)
 
 La CI produit et publie sur la Release GitHub :
 
