@@ -31,6 +31,15 @@ def patch_github_repo(repo: str) -> None:
     VERSION_FILE.write_text(text, encoding="utf-8", newline="\n")
 
 
+def _safe_path_under_root(path: str | Path, *, allowed_root: Path | None = None) -> Path:
+    """Refuse toute écriture hors du dépôt (anti path traversal)."""
+    root = (allowed_root or ROOT).resolve()
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Chemin refusé hors du dépôt : {resolved}")
+    return resolved
+
+
 def write_update_json(
     version: str,
     repo: str,
@@ -48,8 +57,9 @@ def write_update_json(
         "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
         "features": {},
     }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    safe_output = _safe_path_under_root(output)
+    safe_output.parent.mkdir(parents=True, exist_ok=True)
+    safe_output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -67,6 +77,7 @@ def main() -> int:
     version = normalize_version(args.version)
     tag = args.tag.strip() or f"v{version}"
     repo = args.repo.strip()
+    output = _safe_path_under_root(args.update_json)
 
     touched = bump_all(version)
     patch_github_repo(repo)
@@ -75,7 +86,7 @@ def main() -> int:
         repo=repo,
         tag=tag,
         changelog=args.changelog,
-        output=Path(args.update_json),
+        output=output,
     )
 
     print(f"Prepared version={version} repo={repo} tag={tag}")

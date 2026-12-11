@@ -127,6 +127,15 @@ def build_notes(
     return "\n".join(parts).rstrip() + "\n"
 
 
+def _safe_path_under_root(path: str | Path) -> Path:
+    """Refuse toute lecture/écriture hors du dépôt (anti path traversal)."""
+    root = ROOT.resolve()
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Chemin refusé hors du dépôt : {resolved}")
+    return resolved
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build SlotKeeper release notes")
     parser.add_argument("--version", required=True)
@@ -144,14 +153,14 @@ def main() -> int:
     parser.add_argument("--no-commits", action="store_true")
     args = parser.parse_args()
 
-    assets = [Path(p) for p in args.asset]
+    assets = [_safe_path_under_root(p) for p in args.asset]
     notes = build_notes(
         args.version,
         blurb=args.blurb,
         assets=assets,
         include_commits=not args.no_commits,
     )
-    out = Path(args.output)
+    out = _safe_path_under_root(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(notes, encoding="utf-8", newline="\n")
     print(f"Wrote {out} ({len(notes)} chars)")

@@ -10,10 +10,34 @@ from typing import Any, Callable
 
 import paramiko
 
-from core.config_manager import expand_env_path
+from core.config_manager import APP_NAME, expand_env_path
 
 
 ProgressCallback = Callable[[str, int, int], None]
+
+
+def _known_hosts_path() -> Path:
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) / APP_NAME if appdata else Path.home() / f".{APP_NAME.lower()}"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "known_hosts"
+
+
+class _PersistingHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """Enregistre une clé hôte inconnue dans le known_hosts de l'app (1ère connexion)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def missing_host_key(
+        self,
+        client: paramiko.SSHClient,
+        hostname: str,
+        key: paramiko.PKey,
+    ) -> None:
+        client.get_host_keys().add(hostname, key.get_name(), key)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        client.save_host_keys(str(self.path))
 
 
 @dataclass
@@ -74,7 +98,12 @@ class SftpService:
         pkey = self._load_private_key(key_path, passphrase)
 
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # known_hosts système + fichier app (pas d'AutoAddPolicy — sécurité SSH)
+        client.load_system_host_keys()
+        known_hosts = _known_hosts_path()
+        if known_hosts.is_file():
+            client.load_host_keys(str(known_hosts))
+        client.set_missing_host_key_policy(_PersistingHostKeyPolicy(known_hosts))
         client.connect(
             hostname=info.host,
             port=int(info.port),

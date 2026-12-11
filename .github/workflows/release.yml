@@ -24,20 +24,26 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Resolve version
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = "${{ inputs.version }}".Trim().TrimStart('v','V')
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $ver = "$env:INPUT_VERSION".Trim().TrimStart('v','V')
           } else {
-            $ver = "${{ github.ref_name }}".Trim().TrimStart('v','V')
+            $ver = "$env:REF_NAME".Trim().TrimStart('v','V')
           }
           if (-not $ver) { throw "Version manquante" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Version invalide: $ver" }
           $tag = "v$ver"
-          $notes = "${{ inputs.changelog }}"
+          $notes = "$env:INPUT_CHANGELOG"
           if (-not $notes) { $notes = "SlotKeeper $ver" }
           "version=$ver"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -47,14 +53,14 @@ jobs:
           Write-Host "Release $tag ($ver)"
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
           python-version: "3.13"
           cache: pip
 
       - name: Cache Inno Setup
         id: cache-inno
-        uses: actions/cache@v5
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5
         with:
           # Après le 1er run : plus aucun download (package choco + install)
           path: |
@@ -76,13 +82,18 @@ jobs:
 
       - name: Inject version + repo into sources
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_CHANGELOG: ${{ steps.meta.outputs.changelog }}
+          REL_REPO: ${{ github.repository }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           python scripts/prepare_release.py `
-            --version "${{ steps.meta.outputs.version }}" `
-            --repo "${{ github.repository }}" `
-            --tag "${{ steps.meta.outputs.tag }}" `
-            --changelog "${{ steps.meta.outputs.changelog }}" `
+            --version $env:REL_VERSION `
+            --repo $env:REL_REPO `
+            --tag $env:REL_TAG `
+            --changelog $env:REL_CHANGELOG `
             --update-json "dist/update.json"
 
       - name: Sync locale bundle + icons
@@ -138,6 +149,9 @@ jobs:
 
       - name: Compile installer
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_REPO: ${{ github.repository }}
         run: |
           $candidates = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -146,30 +160,38 @@ jobs:
           $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "ISCC.exe manquant (installe le package Chocolatey innosetup)" }
           & $iscc `
-            "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
-            "/DMyAppURL=https://github.com/${{ github.repository }}" `
+            "/DMyAppVersion=$env:REL_VERSION" `
+            "/DMyAppURL=https://github.com/$env:REL_REPO" `
             "installer\SlotKeeper.iss"
           if (-not (Test-Path "dist/SlotKeeper_setup.exe")) { throw "SlotKeeper_setup.exe manquant" }
 
       - name: Ensure update.json present
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_CHANGELOG: ${{ steps.meta.outputs.changelog }}
+          REL_REPO: ${{ github.repository }}
         run: |
           if (-not (Test-Path "dist/update.json")) {
             python scripts/prepare_release.py `
-              --version "${{ steps.meta.outputs.version }}" `
-              --repo "${{ github.repository }}" `
-              --tag "${{ steps.meta.outputs.tag }}" `
-              --changelog "${{ steps.meta.outputs.changelog }}" `
+              --version $env:REL_VERSION `
+              --repo $env:REL_REPO `
+              --tag $env:REL_TAG `
+              --changelog $env:REL_CHANGELOG `
               --update-json "dist/update.json"
           }
           Get-Content dist/update.json
 
       - name: Build release notes
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_CHANGELOG: ${{ steps.meta.outputs.changelog }}
         run: |
           python scripts/build_release_notes.py `
-            --version "${{ steps.meta.outputs.version }}" `
-            --blurb "${{ steps.meta.outputs.changelog }}" `
+            --version $env:REL_VERSION `
+            --blurb $env:REL_CHANGELOG `
             --output "dist/RELEASE_NOTES.md" `
             --asset "dist/SlotKeeper_setup.exe" `
             --asset "dist/SlotKeeper.exe" `
@@ -177,7 +199,7 @@ jobs:
           Get-Content dist/RELEASE_NOTES.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: SlotKeeper ${{ steps.meta.outputs.version }}
