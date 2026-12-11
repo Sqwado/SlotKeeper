@@ -1,6 +1,7 @@
 """Internationalisation légère (FR / EN) avec suivi de la langue système.
 
-Les textes sont dans ui/locales/<lang>.json — un fichier par langue.
+Source éditable : ui/locales/<lang>.json
+Fallback exe : ui/locale_bundle.py (généré par scripts/sync_locale_bundle.py)
 """
 
 from __future__ import annotations
@@ -19,25 +20,54 @@ _current: str = DEFAULT_LANG
 _cache: dict[str, dict[str, str]] = {}
 
 
-def _locales_dir() -> Path:
+def _candidate_locale_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    here = Path(__file__).resolve().parent
+    dirs.append(here / "locales")
+
     if getattr(sys, "frozen", False):
         meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        bundled = meipass / "ui" / "locales"
-        if bundled.is_dir():
-            return bundled
-    return Path(__file__).resolve().parent / "locales"
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.extend(
+            [
+                meipass / "ui" / "locales",
+                meipass / "locales",
+                exe_dir / "ui" / "locales",
+                exe_dir / "locales",
+            ]
+        )
+    return dirs
+
+
+def _load_from_json(lang: str) -> dict[str, str] | None:
+    for base in _candidate_locale_dirs():
+        path = base / f"{lang}.json"
+        if not path.is_file():
+            continue
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(loaded, dict):
+            return {str(k): str(v) for k, v in loaded.items()}
+    return None
+
+
+def _load_from_bundle(lang: str) -> dict[str, str] | None:
+    try:
+        from ui.locale_bundle import BUNDLE
+    except Exception:
+        return None
+    table = BUNDLE.get(lang)
+    if isinstance(table, dict) and table:
+        return {str(k): str(v) for k, v in table.items()}
+    return None
 
 
 def _load_language(lang: str) -> dict[str, str]:
     if lang in _cache:
         return _cache[lang]
-    path = _locales_dir() / f"{lang}.json"
-    data: dict[str, str] = {}
-    if path.is_file():
-        with path.open("r", encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            data = {str(k): str(v) for k, v in loaded.items()}
+    data = _load_from_json(lang) or _load_from_bundle(lang) or {}
     _cache[lang] = data
     return data
 
@@ -60,6 +90,7 @@ def resolve_language(preference: str | None) -> str:
 def set_language(preference: str | None) -> str:
     """Applique la préférence et retourne la langue résolue."""
     global _current
+    _cache.clear()
     _current = resolve_language(preference)
     _load_language(_current)
     return _current

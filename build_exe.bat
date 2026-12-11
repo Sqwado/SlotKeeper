@@ -10,6 +10,8 @@ taskkill /F /IM SlotKeeper.exe >nul 2>&1
 ping -n 2 127.0.0.1 >nul
 
 %PY% -m pip install -r requirements.txt
+%PY% scripts\sync_locale_bundle.py
+if errorlevel 1 exit /b 1
 %PY% scripts\build_icons.py
 if errorlevel 1 exit /b 1
 

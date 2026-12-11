@@ -85,8 +85,10 @@ jobs:
             --changelog "${{ steps.meta.outputs.changelog }}" `
             --update-json "dist/update.json"
 
-      - name: Build icons
-        run: python scripts/build_icons.py
+      - name: Sync locale bundle + icons
+        run: |
+          python scripts/sync_locale_bundle.py
+          python scripts/build_icons.py
 
       - name: Build SlotKeeper.exe (PyInstaller)
         shell: pwsh
